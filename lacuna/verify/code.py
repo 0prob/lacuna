@@ -41,8 +41,14 @@ def check(idea: Idea, cfg) -> list[Check]:
                       detail="computational claim_class but no `structured.code` "
                              "was supplied to execute — nothing to run")]
 
-    timeout = cfg.verify.code_timeout_s
-    mem_mb = cfg.verify.code_memory_mb
+    # Coerce and clamp: these are formatted into Python source below, so a
+    # non-integer value would be code injection, not a misconfiguration.
+    try:
+        timeout = max(1, min(int(cfg.verify.code_timeout_s), 600))
+        mem_mb = max(64, min(int(cfg.verify.code_memory_mb), 8192))
+    except (TypeError, ValueError):
+        return [Check(verifier="sandbox", verdict=Verdict.ERROR,
+                      detail="verify.code_timeout_s / code_memory_mb must be integers")]
     preamble = _HARNESS_PREAMBLE.format(mem_bytes=mem_mb * 1024 * 1024, cpu_s=timeout)
 
     with tempfile.TemporaryDirectory() as td:

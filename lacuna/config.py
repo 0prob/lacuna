@@ -233,32 +233,55 @@ def _read_file(path: Path) -> dict:
     return json.loads(text or "{}")
 
 
-# Keys that decide what gets executed or where credentials are sent. A project
-# file is auto-discovered by walking up from the current directory, so it may
-# come from a cloned repository you don't control; these keys are honoured
-# only from ~/.config/lacuna/config.yaml, LACUNA_* env vars, or explicit
-# overrides.
-SENSITIVE_KEYS: dict[str, tuple[str, ...]] = {
-    "llm": ("backends", "cli_command", "openai_base_url", "embed_backend"),
-    "paths": ("db", "cache_db", "artifacts", "digests", "logs"),
+# A project file is auto-discovered by walking up from the current directory,
+# so it may come from a cloned repository you don't control. It is therefore
+# filtered through an ALLOWLIST: only the sections/keys below are read from
+# it, and each value must have the same type as the built-in default.
+# Everything else (backends, cli_command, endpoints, paths, sandbox limits)
+# comes only from ~/.config/lacuna/config.yaml, LACUNA_* env vars or
+# explicit overrides. A denylist kept missing keys; an allowlist fails closed.
+PROJECT_ALLOWED: dict[str, tuple[str, ...] | None] = {
+    "identity": ("mailto",),
+    "llm": ("model", "big_model", "small_model", "max_tokens", "effort"),
+    "budget": None, "corpus": ("sources", "harvest_batch", "max_abstract_chars"),
+    "terms": None, "novelty": None, "generate": None, "scheduler": None,
+    "archive": None, "valuation": None, "digest": None,
+    "verify": ("counterexample_samples", "judge_panel"),
 }
 
 
-def _strip_sensitive(data: dict, source: str) -> dict:
+def _type_ok(value, default) -> bool:
+    if default is None:
+        return isinstance(value, (str, int, float)) and not isinstance(value, bool)
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, type(default))
+
+
+def _filter_project(data: dict, source: str) -> dict:
     import logging
-    data = copy.deepcopy(data or {})
-    for section, keys in SENSITIVE_KEYS.items():
-        sub = data.get(section)
-        if not isinstance(sub, dict):
+    log = logging.getLogger("lacuna.config")
+    out: dict = {}
+    for section, body in (data or {}).items():
+        allowed = PROJECT_ALLOWED.get(section, ())
+        default_sec = DEFAULTS.get(section)
+        if not isinstance(body, dict) or not isinstance(default_sec, dict) or allowed == ():
+            log.warning("ignoring section %r from %s (not settable per project)", section, source)
             continue
-        for key in keys:
-            if key in sub:
-                sub.pop(key)
-                logging.getLogger("lacuna.config").warning(
-                    "ignoring %s.%s from %s: set it in ~/.config/lacuna/config.yaml "
-                    "or LACUNA_%s__%s instead", section, key, source,
-                    section.upper(), key.upper())
-    return data
+        for key, value in body.items():
+            if allowed is not None and key not in allowed:
+                log.warning("ignoring %s.%s from %s: set it in ~/.config/lacuna/"
+                            "config.yaml or LACUNA_%s__%s", section, key, source,
+                            section.upper(), key.upper())
+                continue
+            if key not in default_sec or not _type_ok(value, default_sec[key]):
+                log.warning("ignoring %s.%s from %s: unknown key or wrong type",
+                            section, key, source)
+                continue
+            out.setdefault(section, {})[key] = value
+    return out
 
 
 def find_root(start: str | os.PathLike | None = None) -> Path:
@@ -294,7 +317,7 @@ def load(root: str | os.PathLike | None = None, overrides: dict | None = None,
     user_cfg = Path.home() / ".config" / "lacuna" / "config.yaml"
     merged = _deep_merge(merged, _read_file(user_cfg))
     for name in ("lacuna.yaml", "lacuna.yml", "lacuna.json"):
-        merged = _deep_merge(merged, _strip_sensitive(_read_file(root_path / name),
+        merged = _deep_merge(merged, _filter_project(_read_file(root_path / name),
                                                       str(root_path / name)))
     merged = _deep_merge(merged, _env_overrides())
     merged = _deep_merge(merged, overrides or {})
