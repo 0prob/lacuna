@@ -101,11 +101,14 @@ class Engine:
 
     # ---------------------------------------------------------------- step
 
-    def step(self, iteration: int | None = None) -> IterationResult:
+    def step(self, iteration: int | None = None, *, domains: list[str] | None = None,
+             operators: list[str] | None = None) -> IterationResult:
         it = iteration if iteration is not None else self.iteration
         result = IterationResult(iteration=it)
         with Timer() as total:
-            arms = self.bandit.ensure_arms(self.operator_ids(), self.domains())
+            doms = domains if domains else self.domains()
+            ops_pool = operators if operators else self.operator_ids()
+            arms = self.bandit.ensure_arms(ops_pool, doms)
             picks = self.bandit.select(arms, 1)
             if not picks:
                 result.note = "no enabled arms"
@@ -169,10 +172,11 @@ class Engine:
         from .graph import domain_terms
         concepts: list[str] = []
         if domain:
-            ids = domain_terms(self.store, [domain], limit=3)
+            keywords = [domain] + [w for w in domain.split() if len(w) >= 4 and w.lower() != domain.lower()]
+            ids = domain_terms(self.store, keywords, limit=5)
             names = self.store.term_names(ids)
             concepts = list(names.values())
-        return Seed(domain=domain, concepts=concepts, origin="scheduler")
+        return Seed(domain=domain, question=domain, concepts=concepts, origin="scheduler")
 
     # ------------------------------------------------------------ pipeline
 
@@ -262,7 +266,9 @@ class Engine:
                 log.warning("active harvest failed: %s", exc)
 
     def run(self, *, iterations: int | None = None, seconds: float | None = None,
-            on_step=None, active_harvest: bool = False) -> list[IterationResult]:
+            on_step=None, active_harvest: bool = False,
+            domains: list[str] | None = None,
+            operators: list[str] | None = None) -> list[IterationResult]:
         """Iterate until either budget is exhausted. Both budgets optional;
         at least one should be set by the caller or this runs forever."""
         self._active_harvest = active_harvest
@@ -278,7 +284,7 @@ class Engine:
             if blocked:
                 log.info("budget exhausted mid-run: %s", why)
                 break
-            r = self.step()
+            r = self.step(domains=domains, operators=operators)
             results.append(r)
             if on_step:
                 on_step(r)

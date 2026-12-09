@@ -598,6 +598,42 @@ class AuditRegressionTests(unittest.TestCase):
                 hits = store.find_similar_ideas(b, max_hamming=6, limit=5)
                 self.assertEqual([h[0] for h in hits], [a.id])
 
+    def test_cli_search_explore_offline_and_prefix_why(self):
+        import io
+        import os
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = make_cfg(root)
+            with Store(cfg.paths.db) as store:
+                store.upsert_docs(swanson_corpus())
+                index_new_docs(store, cfg)
+            buf = io.StringIO()
+            with patch.dict(os.environ, {"LACUNA_LLM__BACKENDS": '["null"]'}):
+                with redirect_stdout(buf):
+                    rc = cli_main([
+                        "--root", str(root), "explore", "viscosity",
+                        "--offline", "--iterations", "2", "--operator", "abc_bridge",
+                    ])
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn("Explore complete", out)
+
+                with Store(cfg.paths.db) as store:
+                    ideas = store.search_ideas("viscosity", limit=5)
+                    self.assertTrue(ideas)
+                    prefix = ideas[0].id[:-4]
+                    resolved, amb = store.resolve_idea_id(prefix)
+                    self.assertEqual(resolved, ideas[0].id)
+                    self.assertEqual(amb, [])
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    self.assertEqual(cli_main(["--root", str(root), "why", prefix]), 0)
+                    self.assertEqual(cli_main(["--root", str(root), "search", "viscosity", "--json"]), 0)
+                self.assertIn("## Claim", buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

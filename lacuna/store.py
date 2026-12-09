@@ -675,6 +675,50 @@ class Store:
             return None
         return self._row_to_idea(row, with_evidence=with_evidence)
 
+    def resolve_idea_id(self, prefix: str) -> tuple[str | None, list[str]]:
+        """Resolve an exact idea id or a unique prefix (with or without 'idea_').
+        Returns (resolved_id, ambiguous_matches)."""
+        exact = self.conn.execute("SELECT id FROM idea WHERE id=?", (prefix,)).fetchone()
+        if exact:
+            return exact[0], []
+        patterns = [f"{prefix}%"]
+        if not prefix.startswith("idea_"):
+            patterns.append(f"idea_{prefix}%")
+        matches: list[str] = []
+        for pat in patterns:
+            rows = self.conn.execute(
+                "SELECT id FROM idea WHERE id LIKE ? ORDER BY created_at DESC LIMIT 10",
+                (pat,),
+            ).fetchall()
+            for (rid,) in rows:
+                if rid not in matches:
+                    matches.append(rid)
+        if len(matches) == 1:
+            return matches[0], []
+        return None, matches
+
+    def search_ideas(self, query: str, limit: int = 20) -> list[Idea]:
+        """Full-text search over generated ideas, ordered by relevance."""
+        if self.has_fts:
+            fts_q = _fts_query(query)
+            if fts_q:
+                try:
+                    rows = self.conn.execute(
+                        "SELECT i.* FROM idea_fts f JOIN idea i ON i.id = f.idea_id "
+                        "WHERE idea_fts MATCH ? ORDER BY bm25(idea_fts, 3.0, 1.0) LIMIT ?",
+                        (fts_q, limit),
+                    ).fetchall()
+                    return [self._row_to_idea(r, with_evidence=False) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+        like = f"%{query[:120]}%"
+        rows = self.conn.execute(
+            "SELECT * FROM idea WHERE title LIKE ? OR statement LIKE ? OR rationale LIKE ? "
+            "ORDER BY score DESC LIMIT ?",
+            (like, like, like, limit),
+        ).fetchall()
+        return [self._row_to_idea(r, with_evidence=False) for r in rows]
+
     def ideas(self, *, status: str | Sequence[str] | None = None, operator: str | None = None,
               domain: str | None = None, min_score: float | None = None,
               order: str = "score DESC", limit: int = 50, offset: int = 0,

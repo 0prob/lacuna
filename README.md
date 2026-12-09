@@ -38,11 +38,9 @@ trusting the mechanism in your domain.
 python3 -m venv .venv && .venv/bin/pip install -e '.[llm]'
 cp lacuna.yaml.example lacuna.yaml      # set identity.mailto (API polite pools)
 .venv/bin/lacuna doctor                 # backends, sources, store health
-.venv/bin/lacuna harvest "your topic" "an adjacent topic" --limit 100
-.venv/bin/lacuna backtest               # how well does bridging work here?
-.venv/bin/lacuna run --iterations 20    # generate -> screen -> verify -> rank
-.venv/bin/lacuna digest                 # the short list worth reading
-.venv/bin/lacuna why <idea-id>          # full dossier for one idea
+.venv/bin/lacuna explore "your topic" --iterations 10  # harvest, run, and rank in one step
+.venv/bin/lacuna search "your topic"    # search local docs and ideas
+.venv/bin/lacuna why <idea-id>          # full dossier (ID prefix ok)
 ```
 
 To enable LLM-assisted stages set `ANTHROPIC_API_KEY` (or point the
@@ -56,11 +54,13 @@ $5/day by default; change `budget.usd_per_day` in `~/.config/lacuna/config.yaml`
 |---|---|
 | `lacuna init` | initialize a working directory and database |
 | `lacuna doctor` | probe LLM backends and literature sources, report store health |
+| `lacuna explore TOPIC...` | harvest (if needed), run discovery on a topic, and show top ideas |
 | `lacuna harvest QUERY...` | pull literature into the local ledger and index it |
-| `lacuna run --iterations N \| --seconds T` | run the discovery loop |
+| `lacuna run [--topic T...] [--iterations N]` | run discovery iterations (defaults to 10; `--forever` for continuous) |
+| `lacuna search QUERY...` | search local harvested documents and generated ideas (`--json` supported) |
 | `lacuna digest` | ranked top-N with next action and falsifier per idea |
-| `lacuna why ID` | dossier: claim, prior art found, every check and verdict |
-| `lacuna top` | all ideas by score |
+| `lacuna why ID` | dossier: claim, prior art found, every check and verdict (prefix ok) |
+| `lacuna top` | all ideas by score (`--json` supported) |
 | `lacuna rate ID RATING` | record human feedback (`useful`, `promising`, `trivial`, `known`, `wrong`) |
 | `lacuna arms` | which operators the scheduler is learning to favor |
 | `lacuna backtest` | time-sliced retrospective validation |
