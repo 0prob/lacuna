@@ -1,4 +1,5 @@
-"""Literature clients: arXiv, OpenAlex, Crossref, Semantic Scholar, Wikipedia.
+"""Literature clients: arXiv, OpenAlex, Crossref, Semantic Scholar, Wikipedia,
+PubMed, Europe PMC and ClinicalTrials.gov.
 
 Two jobs:
 
@@ -47,6 +48,7 @@ class Source:
         self.ua = cfg.identity.user_agent
         if self.mailto:
             self.ua = f"{self.ua} mailto:{self.mailto}"
+        self.last_error = ""
 
     @property
     def min_interval(self) -> float:
@@ -60,10 +62,13 @@ class Source:
         # further call in the next few minutes only burns retry/backoff time
         # (minutes per idea against Semantic Scholar's unauthenticated tier).
         if time.monotonic() < getattr(self, "_cooldown_until", 0.0):
+            self.last_error = "cooldown"
             return []
+        self.last_error = ""
         try:
             return self._search(query, limit, year_max, year_min)
         except HttpError as exc:
+            self.last_error = f"HTTP {exc.status}" if exc.status else truncate(str(exc), 120)
             if exc.status in (0, 403, 429) or exc.status >= 500:
                 self._cooldown_until = time.monotonic() + self.COOLDOWN_S
                 log.warning("%s unavailable (HTTP %s); pausing it for %.0fs",
@@ -71,6 +76,7 @@ class Source:
             else:
                 log.warning("%s search failed: %s", self.name, truncate(str(exc), 200))
         except Exception as exc:  # malformed payloads are common in the wild
+            self.last_error = f"{type(exc).__name__}: {truncate(str(exc), 120)}"
             log.warning("%s search error: %s: %s", self.name, type(exc).__name__,
                         truncate(str(exc), 200))
         return []
@@ -400,12 +406,295 @@ class Wikipedia(Source):
         return out
 
 
+# --------------------------------------------------------------------- PubMed
+
+
+_LUCENE_BAD = re.compile(r'[^\w\s"\-]')
+
+
+def _year_of(text: str) -> int:
+    m = re.search(r"(1[89]\d\d|20\d\d)", text or "")
+    return int(m.group(1)) if m else 0
+
+
+def _dedupe_concepts(pairs) -> list[dict]:
+    out: dict[str, dict] = {}
+    for name, score in pairs:
+        key = (name or "").lower().strip()
+        if key and key not in out:  # first (highest-priority) mention wins
+            out[key] = {"name": key, "score": score}
+    return list(out.values())
+
+
+def _pmid_id(pmid: str) -> str:
+    # PubMed and Europe PMC both index MEDLINE; a shared id scheme means the
+    # same paper harvested through either source lands on one ledger row
+    # instead of being double-counted in the co-occurrence graph.
+    return f"pmid:{pmid}"
+
+
+class PubMed(Source):
+    """MEDLINE via NCBI E-utilities: the corpus Swanson's own discoveries were
+    made on, ~37M biomedical records with curated MeSH indexing.
+
+    MeSH descriptors are kept as `concepts` — controlled vocabulary written by
+    human indexers — rather than merged into the abstract, so the n-gram graph
+    still sees only author language. NCBI allows 3 requests/s anonymously and
+    10/s with a free API key (`corpus.ncbi_api_key`, user config only).
+    """
+
+    name = "pubmed"
+    ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+
+    def __init__(self, cfg, cache: HttpCache):
+        super().__init__(cfg, cache)
+        import os
+        self.api_key = (getattr(cfg.corpus, "ncbi_api_key", "") or
+                        os.environ.get("NCBI_API_KEY", ""))
+
+    @property
+    def min_interval(self) -> float:
+        base = super().min_interval
+        return min(base, 0.11) if self.api_key else base
+
+    def _common(self) -> dict:
+        return {"tool": "lacuna", "email": self.mailto or None,
+                "api_key": self.api_key or None}
+
+    def _search(self, query: str, limit: int, year_max: int | None,
+                year_min: int | None) -> list[Doc]:
+        params = {"db": "pubmed", "term": f"({query}) AND hasabstract",
+                  "retmax": min(200, max(1, limit)), "retmode": "json",
+                  "sort": "relevance", **self._common()}
+        if year_min or year_max:  # E-utilities needs both ends of the range
+            params.update(datetype="pdat", mindate=str(year_min or 1800),
+                          maxdate=str(year_max or 2100))
+        data = http_json(self.ESEARCH, params=params, cache=self.cache,
+                         rate_key="ncbi", min_interval=self.min_interval,
+                         user_agent=self.ua)
+        ids = ((data.get("esearchresult") or {}).get("idlist")) or []
+        return self.fetch(ids[:limit])
+
+    def fetch(self, pmids: Sequence[str]) -> list[Doc]:
+        if not pmids:
+            return []
+        raw = http_get(self.EFETCH, params={"db": "pubmed", "id": ",".join(pmids),
+                                            "retmode": "xml", **self._common()},
+                       cache=self.cache, rate_key="ncbi",
+                       min_interval=self.min_interval, accept="application/xml",
+                       user_agent=self.ua)
+        docs = {d.native_id: d for d in self._parse(raw)}
+        return [docs[p] for p in pmids if p in docs]  # keep relevance order
+
+    def _parse(self, raw: bytes) -> list[Doc]:
+        root = ET.fromstring(raw)
+        out: list[Doc] = []
+        for art in root.iter("PubmedArticle"):
+            cit = art.find("MedlineCitation")
+            if cit is None:
+                continue
+            pmid = (cit.findtext("PMID") or "").strip()
+            a = cit.find("Article")
+            if not pmid or a is None:
+                continue
+            # AbstractText carries inline markup (<i>, <sup>) and, for
+            # structured abstracts, one element per labelled section.
+            # Older records (e.g. POPLINE/PIP) keep the only English abstract
+            # in OtherAbstract; `hasabstract` matches them, so read it too.
+            texts = a.findall("Abstract/AbstractText") or [
+                t for oa in cit.findall("OtherAbstract")
+                if (oa.get("Language") or "eng") == "eng"
+                for t in oa.findall("AbstractText")]
+            parts = []
+            for t in texts:
+                body = norm_ws("".join(t.itertext()))
+                label = t.get("Label")
+                parts.append(f"{label.title()}: {body}" if label and body else body)
+            pub = a.find("Journal/JournalIssue/PubDate")
+            year = 0
+            if pub is not None:
+                year = _year_of(pub.findtext("Year") or pub.findtext("MedlineDate") or "")
+            authors = []
+            for au in a.findall("AuthorList/Author"):
+                nm = au.findtext("CollectiveName") or \
+                    f"{au.findtext('ForeName') or ''} {au.findtext('LastName') or ''}"
+                if norm_ws(nm):
+                    authors.append(norm_ws(nm))
+            doi = ""
+            for aid in art.findall("PubmedData/ArticleIdList/ArticleId"):
+                if aid.get("IdType") == "doi":
+                    doi = (aid.text or "").strip()
+            mesh = [{"name": (m.findtext("DescriptorName") or "").lower(),
+                     "score": 1.0 if (m.find("DescriptorName") is not None and
+                                      m.find("DescriptorName").get("MajorTopicYN") == "Y")
+                     else 0.5}
+                    for m in cit.findall("MeshHeadingList/MeshHeading")]
+            out.append(Doc(
+                id=_pmid_id(pmid),
+                source="pubmed",
+                native_id=pmid,
+                title=norm_ws("".join(a.find("ArticleTitle").itertext())
+                              if a.find("ArticleTitle") is not None else ""),
+                abstract=clean_text(" ".join(p for p in parts if p),
+                                    self.cfg.corpus.max_abstract_chars),
+                year=year,
+                authors=authors[:20],
+                venue=norm_ws(a.findtext("Journal/Title") or ""),
+                doi=doi,
+                url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                concepts=[m for m in mesh if m["name"]][:12],
+            ))
+        return out
+
+
+# ----------------------------------------------------------------- Europe PMC
+
+
+class EuropePMC(Source):
+    """PubMed plus PMC full-text records, Agricola, patents and — the reason to
+    run it alongside PubMed — bioRxiv/medRxiv/Research Square preprints, which
+    is where a "new" biomedical connection usually appears first. Abstracts
+    come back inline in one call, no second fetch."""
+
+    name = "europepmc"
+    BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
+    def _search(self, query: str, limit: int, year_max: int | None,
+                year_min: int | None) -> list[Doc]:
+        q = norm_ws(_LUCENE_BAD.sub(" ", query)) or "science"
+        q = f"({q}) AND HAS_ABSTRACT:y"
+        if year_min or year_max:
+            q += f" AND PUB_YEAR:[{year_min or 1800} TO {year_max or 2100}]"
+        params = {"query": q, "format": "json", "resultType": "core",
+                  "pageSize": min(100, max(1, limit)), "cursorMark": "*"}
+        data = http_json(self.BASE, params=params, cache=self.cache,
+                         rate_key="europepmc", min_interval=self.min_interval,
+                         user_agent=self.ua)
+        items = ((data.get("resultList") or {}).get("result")) or []
+        return [self._to_doc(r) for r in items][:limit]
+
+    def _to_doc(self, r: dict) -> Doc:
+        src, rid = r.get("source") or "", r.get("id") or ""
+        pmid, doi = r.get("pmid") or "", r.get("doi") or ""
+        if pmid:
+            did = _pmid_id(pmid)
+        elif doi:
+            did = f"doi:{doi}"
+        else:
+            did = f"europepmc:{src}:{rid}"
+        authors = [a.get("fullName", "") for a in
+                   ((r.get("authorList") or {}).get("author") or [])]
+        if not authors and r.get("authorString"):
+            authors = [s.strip() for s in r["authorString"].split(",")]
+        journal = ((r.get("journalInfo") or {}).get("journal") or {}).get("title") or ""
+        venue = journal or ("preprint" if src == "PPR" else src)
+        mesh = [{"name": (m.get("descriptorName") or "").lower(),
+                 "score": 1.0 if m.get("majorTopic_YN") == "Y" else 0.5}
+                for m in ((r.get("meshHeadingList") or {}).get("meshHeading") or [])]
+        kws = [{"name": k.lower(), "score": 0.5}
+               for k in ((r.get("keywordList") or {}).get("keyword") or [])]
+        return Doc(
+            id=did,
+            source="europepmc",
+            native_id=f"{src}:{rid}",
+            title=norm_ws(re.sub(r"<[^>]+>", "", r.get("title") or "")),
+            abstract=clean_text(r.get("abstractText") or "",
+                                self.cfg.corpus.max_abstract_chars),
+            year=int(r.get("pubYear") or 0),
+            published=r.get("firstPublicationDate") or "",
+            authors=[a for a in authors if a][:20],
+            venue=venue,
+            doi=doi,
+            url=f"https://europepmc.org/article/{src}/{rid}",
+            concepts=[c for c in (mesh or kws) if c["name"]][:12],
+            citations=int(r.get("citedByCount") or 0),
+        )
+
+
+# ----------------------------------------------------------- ClinicalTrials.gov
+
+
+class ClinicalTrials(Source):
+    """Registered human studies (ClinicalTrials.gov API v2).
+
+    The novelty screen's most specific false-positive catcher for biomedical
+    bridges: "drug A might help condition C" is not new if someone has already
+    registered a trial of A in C — often years before any paper says so. The
+    record's text is built from conditions, interventions and the brief
+    summary, so A and C co-occur in it exactly as they would in an abstract.
+    Year filtering uses the study start date.
+    """
+
+    name = "clinicaltrials"
+    BASE = "https://clinicaltrials.gov/api/v2/studies"
+    FIELDS = ("NCTId,BriefTitle,OfficialTitle,BriefSummary,Condition,Keyword,"
+              "InterventionName,StartDate,OverallStatus,LeadSponsorName,Phase")
+
+    def _search(self, query: str, limit: int, year_max: int | None,
+                year_min: int | None) -> list[Doc]:
+        params = {"query.term": query, "pageSize": min(100, max(1, limit)),
+                  "format": "json", "fields": self.FIELDS}
+        if year_min or year_max:
+            params["filter.advanced"] = (f"AREA[StartDate]RANGE[{year_min or 1900}-01-01,"
+                                         f"{year_max or 2100}-12-31]")
+        data = http_json(self.BASE, params=params, cache=self.cache,
+                         rate_key="clinicaltrials", min_interval=self.min_interval,
+                         user_agent=self.ua)
+        docs = [self._to_doc(s) for s in (data.get("studies") or [])]
+        # Belt and braces for backtests: a study with no start date must not
+        # leak into a frozen past.
+        if year_max:
+            docs = [d for d in docs if d.year and d.year <= year_max]
+        if year_min:
+            docs = [d for d in docs if d.year and d.year >= year_min]
+        return docs[:limit]
+
+    def _to_doc(self, s: dict) -> Doc:
+        p = s.get("protocolSection") or {}
+        ident = p.get("identificationModule") or {}
+        nct = ident.get("nctId") or ""
+        conds = (p.get("conditionsModule") or {}).get("conditions") or []
+        kws = (p.get("conditionsModule") or {}).get("keywords") or []
+        ivs = [i.get("name", "") for i in
+               ((p.get("armsInterventionsModule") or {}).get("interventions") or [])]
+        status = p.get("statusModule") or {}
+        start = ((status.get("startDateStruct") or {}).get("date")) or ""
+        summary = (p.get("descriptionModule") or {}).get("briefSummary") or ""
+        phases = (p.get("designModule") or {}).get("phases") or []
+        text = " ".join(filter(None, [
+            f"Conditions: {'; '.join(conds)}." if conds else "",
+            f"Interventions: {'; '.join(i for i in ivs if i)}." if any(ivs) else "",
+            summary,
+        ]))
+        sponsor = ((p.get("sponsorCollaboratorsModule") or {}).get("leadSponsor")
+                   or {}).get("name") or ""
+        return Doc(
+            id=f"nct:{nct}",
+            source="clinicaltrials",
+            native_id=nct,
+            title=norm_ws(ident.get("officialTitle") or ident.get("briefTitle") or ""),
+            abstract=clean_text(text, self.cfg.corpus.max_abstract_chars),
+            year=_year_of(start[:4]),
+            published=start,
+            authors=[sponsor] if sponsor else [],
+            venue="ClinicalTrials.gov" + (f" ({', '.join(phases)})" if phases else ""),
+            url=f"https://clinicaltrials.gov/study/{nct}",
+            concepts=_dedupe_concepts([(c, 1.0) for c in conds[:8]] +
+                                      [(k, 0.5) for k in kws[:4]]),
+            raw={"status": status.get("overallStatus") or ""},
+        )
+
+
 SOURCES = {
     "openalex": OpenAlex,
     "arxiv": ArxivSource,
     "crossref": Crossref,
     "s2": SemanticScholar,
     "wikipedia": Wikipedia,
+    "pubmed": PubMed,
+    "europepmc": EuropePMC,
+    "clinicaltrials": ClinicalTrials,
 }
 
 
@@ -434,10 +723,19 @@ class Corpus:
         for name in (sources or self.cfg.corpus.sources):
             src = self.sources.get(name)
             if src is None:
-                continue
+                cls = SOURCES.get(name)
+                if cls is None:
+                    log.warning("unknown corpus source %r", name)
+                    continue
+                src = cls(self.cfg, self.cache)
+                self.sources[name] = src
             out[name] = src.search(query, limit=limit, year_max=year_max,
                                    year_min=year_min)
         return out
+
+    def last_error(self, source_name: str) -> str:
+        src = self.sources.get(source_name)
+        return src.last_error if src is not None else ""
 
     def harvest(self, queries: Iterable[str], sources: Sequence[str] | None = None,
                 per_query: int = 100, year_min: int | None = None,
@@ -460,3 +758,12 @@ class Corpus:
 
     def cache_stats(self) -> dict:
         return self.cache.stats()
+
+    def close(self) -> None:
+        self.cache.close()
+
+    def __enter__(self) -> "Corpus":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

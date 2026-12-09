@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS doc(
 CREATE INDEX IF NOT EXISTS doc_year   ON doc(year);
 CREATE INDEX IF NOT EXISTS doc_source ON doc(source);
 CREATE INDEX IF NOT EXISTS doc_doi    ON doc(doi) WHERE doi <> '';
+CREATE INDEX IF NOT EXISTS doc_title_low ON doc(lower(title)) WHERE title <> '';
 
 -- Terms are the vocabulary of the concept graph: normalised n-grams with the year
 -- they were first seen, which is what makes time-sliced backtesting possible.
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS cooc(
     a          INTEGER NOT NULL,
     b          INTEGER NOT NULL,
     n          INTEGER NOT NULL DEFAULT 0,
+    sent_n     INTEGER NOT NULL DEFAULT 0,
     first_year INTEGER NOT NULL DEFAULT 0,
     last_year  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(a, b)
@@ -146,6 +148,14 @@ CREATE INDEX IF NOT EXISTS idea_score  ON idea(score DESC);
 CREATE INDEX IF NOT EXISTS idea_op     ON idea(operator);
 CREATE INDEX IF NOT EXISTS idea_iter   ON idea(iteration);
 CREATE INDEX IF NOT EXISTS idea_fp     ON idea(fingerprint);
+
+CREATE TABLE IF NOT EXISTS idea_simhash_band(
+    band    INTEGER NOT NULL,
+    key     INTEGER NOT NULL,
+    idea_id TEXT NOT NULL REFERENCES idea(id) ON DELETE CASCADE,
+    PRIMARY KEY(band, key, idea_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idea_simhash_band_id ON idea_simhash_band(idea_id);
 
 CREATE TABLE IF NOT EXISTS probe(
     id       INTEGER PRIMARY KEY,
@@ -309,6 +319,8 @@ class Store:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         self.has_fts = True
         self._init()
 
@@ -323,16 +335,36 @@ class Store:
             c.execute("PRAGMA busy_timeout=30000")
             c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
+            with self._lock:
+                self._conns.append(c)
         return c
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         c = self.conn
+        if c.in_transaction:
+            sp = f"sp_{threading.get_ident()}"
+            c.execute(f"SAVEPOINT {sp}")
+            try:
+                yield c
+            except Exception:
+                try:
+                    c.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    c.execute(f"RELEASE SAVEPOINT {sp}")
+                except sqlite3.Error:
+                    pass
+                raise
+            else:
+                c.execute(f"RELEASE SAVEPOINT {sp}")
+            return
         c.execute("BEGIN IMMEDIATE")
         try:
             yield c
         except Exception:
-            c.execute("ROLLBACK")
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
         else:
             c.execute("COMMIT")
@@ -353,12 +385,37 @@ class Store:
         elif int(cur[0]) != SCHEMA_VERSION:
             # Additive-only migrations: CREATE TABLE IF NOT EXISTS above already ran.
             c.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(SCHEMA_VERSION),))
+        cooc_cols = {r[1] for r in c.execute("PRAGMA table_info(cooc)").fetchall()}
+        if "sent_n" not in cooc_cols:
+            c.execute("ALTER TABLE cooc ADD COLUMN sent_n INTEGER NOT NULL DEFAULT 0")
+        has_bands = c.execute("SELECT 1 FROM idea_simhash_band LIMIT 1").fetchone()
+        if not has_bands:
+            rows = c.execute("SELECT id, simhash FROM idea WHERE simhash<>0").fetchall()
+            if rows:
+                band_rows = []
+                for rid, sh in rows:
+                    for b, k in _simhash_bands(int(sh)):
+                        band_rows.append((b, k, rid))
+                c.executemany(
+                    "INSERT OR IGNORE INTO idea_simhash_band(band,key,idea_id) VALUES(?,?,?)",
+                    band_rows,
+                )
 
     def close(self) -> None:
-        c = getattr(self._local, "conn", None)
-        if c is not None:
-            c.close()
-            self._local.conn = None
+        with self._lock:
+            conns, self._conns = self._conns, []
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        self._local.conn = None
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ---------------------------------------------------------------- kv meta
 
@@ -381,17 +438,47 @@ class Store:
     # --------------------------------------------------------------- documents
 
     def upsert_docs(self, docs: Iterable[Doc]) -> int:
-        rows, fts = [], []
-        for d in docs:
-            rows.append((
-                d.id, d.source, d.native_id, d.title, d.abstract, int(d.year or 0),
-                d.published, jdump(d.authors), d.venue, d.doi, d.url,
-                jdump(d.concepts), int(d.citations or 0), jdump(d.raw), iso(),
-            ))
-            fts.append((d.id, d.title, d.abstract))
-        if not rows:
+        doc_list = list(docs)
+        if not doc_list:
             return 0
+        rows, fts = [], []
+        seen_dois: set[str] = set()
+        seen_titles: dict[tuple[str, int], str] = {}
         with self.tx() as c:
+            for d in doc_list:
+                doi_norm = (d.doi or "").strip().lower()
+                title_norm = " ".join((d.title or "").lower().split())
+                if doi_norm:
+                    if doi_norm in seen_dois:
+                        continue
+                    existing = c.execute(
+                        "SELECT id FROM doc WHERE lower(doi)=? AND id<>? LIMIT 1",
+                        (doi_norm, d.id),
+                    ).fetchone()
+                    if existing:
+                        continue
+                    seen_dois.add(doi_norm)
+                if len(title_norm) >= 25:
+                    tkey = (title_norm, int(d.year or 0))
+                    if tkey in seen_titles and seen_titles[tkey] != d.source:
+                        continue
+                    existing = c.execute(
+                        "SELECT id, year, source FROM doc WHERE lower(title)=? AND id<>? LIMIT 1",
+                        (title_norm, d.id),
+                    ).fetchone()
+                    if existing and existing[2] != d.source and (
+                        not d.year or not existing[1] or abs(int(d.year) - int(existing[1])) <= 1
+                    ):
+                        continue
+                    seen_titles.setdefault(tkey, d.source)
+                rows.append((
+                    d.id, d.source, d.native_id, d.title, d.abstract, int(d.year or 0),
+                    d.published, jdump(d.authors), d.venue, d.doi, d.url,
+                    jdump(d.concepts), int(d.citations or 0), jdump(d.raw), iso(),
+                ))
+                fts.append((d.id, d.title, d.abstract))
+            if not rows:
+                return 0
             before = c.execute("SELECT COUNT(*) FROM doc").fetchone()[0]
             c.executemany(
                 "INSERT INTO doc(id,source,native_id,title,abstract,year,published,authors,"
@@ -474,11 +561,12 @@ class Store:
                     (year, year, year, row[0]),
                 )
             return int(row[0])
-        cur = c.execute(
-            "INSERT INTO term(name,kind,first_year,last_year) VALUES(?,?,?,?)",
+        c.execute(
+            "INSERT OR IGNORE INTO term(name,kind,first_year,last_year) VALUES(?,?,?,?)",
             (name, kind, year, year),
         )
-        return int(cur.lastrowid)
+        row = c.execute("SELECT id FROM term WHERE name=?", (name,)).fetchone()
+        return int(row[0])
 
     def term_name(self, tid: int) -> str:
         row = self.conn.execute("SELECT name FROM term WHERE id=?", (tid,)).fetchone()
@@ -522,7 +610,8 @@ class Store:
                      tokens=excluded.tokens, structured=excluded.structured,
                      tags=excluded.tags, valuation=excluded.valuation,
                      title=excluded.title, statement=excluded.statement,
-                     rationale=excluded.rationale, claim_class=excluded.claim_class
+                     rationale=excluded.rationale, claim_class=excluded.claim_class,
+                     fingerprint=excluded.fingerprint, simhash=excluded.simhash
                 """,
                 {
                     **row,
@@ -537,21 +626,23 @@ class Store:
                 c.execute("DELETE FROM idea_fts WHERE idea_id=?", (idea.id,))
                 c.execute("INSERT INTO idea_fts(idea_id,title,statement) VALUES(?,?,?)",
                           (idea.id, idea.title, idea.statement))
+            c.execute("DELETE FROM idea_simhash_band WHERE idea_id=?", (idea.id,))
+            c.executemany(
+                "INSERT INTO idea_simhash_band(band,key,idea_id) VALUES(?,?,?)",
+                [(b, k, idea.id) for b, k in _simhash_bands(row["simhash"])],
+            )
             # Evidence rows are append-only and flagged in place, so re-saving an
             # idea never duplicates or destroys what an earlier run observed.
-            for p in idea.novelty.probes:
-                if p.stored:
-                    continue
+            new_probes = [p for p in idea.novelty.probes if not p.stored]
+            for p in new_probes:
                 c.execute(
                     "INSERT INTO probe(idea_id,query,source,n_hits,top_sim,top_hits,error,ran_at)"
                     " VALUES(?,?,?,?,?,?,?,?)",
                     (idea.id, p.query, p.source, p.n_hits, p.top_sim,
                      jdump(p.top_hits), p.error, p.ran_at),
                 )
-                p.stored = True
-            for ch in idea.checks:
-                if ch.stored:
-                    continue
+            new_checks = [ch for ch in idea.checks if not ch.stored]
+            for ch in new_checks:
                 c.execute(
                     "INSERT INTO check_result(idea_id,verifier,verdict,confidence,detail,"
                     "artifact,counterexample,needs_llm,seconds,ran_at) "
@@ -559,7 +650,10 @@ class Store:
                     (idea.id, ch.verifier, ch.verdict.value, ch.confidence, ch.detail,
                      ch.artifact, ch.counterexample, int(ch.needs_llm), ch.seconds, ch.ran_at),
                 )
-                ch.stored = True
+        for p in new_probes:
+            p.stored = True
+        for ch in new_checks:
+            ch.stored = True
         # Derived verification is recomputed from the persisted evidence, never from
         # whatever happened to be in memory — saving a lightly-loaded Idea must not
         # silently erase a verdict an earlier stage recorded.
@@ -603,9 +697,29 @@ class Store:
         allowed = {"score DESC", "score ASC", "created_at DESC", "created_at ASC",
                    "elo DESC", "novelty DESC", "iteration DESC"}
         sql += f" ORDER BY {order if order in allowed else 'score DESC'}"
-        sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
+        if limit and limit > 0:
+            sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
         return [self._row_to_idea(r, with_evidence=with_evidence)
                 for r in self.conn.execute(sql, args)]
+
+    def top_elites(self, limit: int = 6, *, exclude_ids: set[str] | None = None) -> list[Idea]:
+        """Return distinct top-scoring archive elites (for global Elo calibration)."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT idea_id FROM elite ORDER BY fitness DESC LIMIT ?",
+            (max(1, limit * 2),),
+        ).fetchall()
+        out: list[Idea] = []
+        skip = exclude_ids or set()
+        for (iid,) in rows:
+            if iid in skip:
+                continue
+            idea = self.get_idea(iid, with_evidence=False)
+            if idea is not None:
+                out.append(idea)
+                skip.add(iid)
+            if len(out) >= limit:
+                break
+        return out
 
     def count_ideas(self, status: str | None = None) -> int:
         if status:
@@ -619,16 +733,29 @@ class Store:
 
     def find_similar_ideas(self, idea: Idea, max_hamming: int = 8,
                            limit: int = 20) -> list[tuple[str, int]]:
-        """Cheap near-duplicate lookup over stored simhashes.
-
-        Linear over the idea table, which is fine into the low hundreds of
-        thousands; past that, band the simhash into buckets.
-        """
+        """Near-duplicate lookup over stored simhashes using 9-band LSH for
+        max_hamming <= 8 (exact by pigeonhole principle), falling back to a
+        linear scan for wider thresholds."""
         h = to_signed64(simhash(idea.text()))
         out = []
-        for rid, rh in self.conn.execute(
-            "SELECT id, simhash FROM idea WHERE id<>? AND simhash<>0", (idea.id,)
-        ):
+        if max_hamming <= 8:
+            bands = _simhash_bands(h)
+            clauses = " OR ".join("(b.band=? AND b.key=?)" for _ in bands)
+            args: list[Any] = []
+            for b, k in bands:
+                args.extend((b, k))
+            args.append(idea.id)
+            rows = self.conn.execute(
+                f"SELECT DISTINCT i.id, i.simhash FROM idea_simhash_band b "
+                f"JOIN idea i ON i.id = b.idea_id "
+                f"WHERE ({clauses}) AND i.id<>? AND i.simhash<>0",
+                args,
+            )
+        else:
+            rows = self.conn.execute(
+                "SELECT id, simhash FROM idea WHERE id<>? AND simhash<>0", (idea.id,)
+            )
+        for rid, rh in rows:
             d = hamming(h, int(rh))
             if d <= max_hamming:
                 out.append((rid, d))
@@ -786,6 +913,16 @@ class Store:
 
 
 # ------------------------------------------------------------------- helpers
+
+
+def _simhash_bands(signed_h: int) -> list[tuple[int, int]]:
+    """Split a 64-bit simhash into 9 non-overlapping bands (8x7-bit + 1x8-bit).
+    By the pigeonhole principle, any two hashes within Hamming distance <= 8
+    must share at least one identical band."""
+    u = int(signed_h) & ((1 << 64) - 1)
+    bands = [(b, (u >> (b * 7)) & 0x7F) for b in range(8)]
+    bands.append((8, (u >> 56) & 0xFF))
+    return bands
 
 
 def _safe_enum(cls, value, default):

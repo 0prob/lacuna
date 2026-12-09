@@ -11,6 +11,8 @@ depends on that step happening.
 
 from __future__ import annotations
 
+import re
+
 from ..graph import Bridge, direct_cooc, domain_terms, find_bridges, gap_terms
 from ..util import jload
 from ..types import ClaimClass, Generation, Idea, Seed
@@ -50,7 +52,7 @@ def _proposed_pairs(store) -> set[tuple[int, int]]:
     first iteration is a duplicate the dedup gate has to throw away."""
     out: set[tuple[int, int]] = set()
     for (raw,) in store.conn.execute(
-            "SELECT structured FROM idea WHERE operator='abc_bridge'"):
+            "SELECT structured FROM idea WHERE operator IN ('abc_bridge', 'concept_bridge')"):
         br = (jload(raw, {}) or {}).get("bridge") or {}
         a, c = br.get("a_id"), br.get("c_id")
         if isinstance(a, int) and isinstance(c, int):
@@ -67,11 +69,12 @@ def _bridge_to_idea(br: Bridge, seed: Seed, operator: str) -> Idea:
     )
     rationale = (
         f"'{br.a_name}'-'{br.b_name}' association NPMI={br.npmi_ab:.2f} "
-        f"(first documented {br.ab_first_year or 'unknown'}); "
+        f"(first documented {br.ab_first_year or 'unknown'}, polarity={br.ab_polarity}); "
         f"'{br.b_name}'-'{br.c_name}' NPMI={br.npmi_bc:.2f} "
-        f"(first documented {br.bc_first_year or 'unknown'}). "
+        f"(first documented {br.bc_first_year or 'unknown'}, polarity={br.bc_polarity}). "
         f"Direct co-occurrence of '{br.a_name}' and '{br.c_name}' in the harvested "
-        f"corpus: {br.direct_ac} documents. Bridge score {br.strength:.2f}."
+        f"corpus: {br.direct_ac} documents. Same-sentence leg hits: {br.sentence_coocs}. "
+        f"Bridge score {br.strength:.2f}."
     )
     idea = Idea(
         title=f"{br.a_name} ↔ {br.c_name} via {br.b_name}",
@@ -86,6 +89,8 @@ def _bridge_to_idea(br: Bridge, seed: Seed, operator: str) -> Idea:
             "bridge": {"a": br.a_name, "b": br.b_name, "c": br.c_name,
                        "a_id": br.a, "b_id": br.b, "c_id": br.c,
                        "npmi_ab": round(br.npmi_ab, 3), "npmi_bc": round(br.npmi_bc, 3),
+                       "ab_polarity": br.ab_polarity, "bc_polarity": br.bc_polarity,
+                       "sentence_coocs": br.sentence_coocs,
                        "strength": br.strength, "direct_ac": br.direct_ac,
                        "ab_docs": br.ab_docs, "bc_docs": br.bc_docs},
         },
@@ -193,3 +198,110 @@ def morphological_combo(store, cfg, llm, seed: Seed) -> Generation:
             if len(ideas) >= cfg.generate.candidates_per_iteration:
                 return Generation(ideas=ideas, note="capped")
     return Generation(ideas=ideas)
+
+
+_CON_NEG = re.compile(
+    r"\b(no evidence|does not|did not|failed to|no significant|null result|"
+    r"contrary to|refute[sd]?|disprove[sd]?|inconsistent with|no effect)\b", re.I)
+_CON_POS = re.compile(
+    r"\b(confirm(?:s|ed)?|support[s]?|consistent with|demonstrate[sd]?|"
+    r"validat(?:e|ed|es)|significant(?:ly)?\s+(?:improv|increas|reduc|decreas))\b", re.I)
+
+
+@register("contradiction_mine", "deterministic")
+def contradiction_mine(store, cfg, llm, seed: Seed) -> Generation:
+    """Find pairs of harvested documents sharing strong terms/concepts where one
+    reports positive/supporting evidence and the other reports null/negating
+    evidence."""
+    rows = store.conn.execute(
+        "SELECT c.a, c.b, ta.name, tb.name, c.n "
+        "FROM cooc c JOIN term ta ON ta.id=c.a JOIN term tb ON tb.id=c.b "
+        "WHERE c.n >= 2 ORDER BY c.n DESC LIMIT 120"
+    ).fetchall()
+    if seed.concepts:
+        keys = [k.lower() for k in seed.concepts]
+        filtered = [r for r in rows if any(k in r[2] or k in r[3] for k in keys)]
+        if filtered:
+            rows = filtered
+
+    ideas: list[Idea] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for a, b, na, nb, _ in rows:
+        doc_rows = store.conn.execute(
+            "SELECT d.id, d.title, d.abstract, d.year FROM doc d "
+            "JOIN doc_term dt1 ON dt1.doc_id=d.id AND dt1.term_id=? "
+            "JOIN doc_term dt2 ON dt2.doc_id=d.id AND dt2.term_id=? "
+            "LIMIT 12", (a, b),
+        ).fetchall()
+        pos_doc = neg_doc = None
+        for did, title, abstract, year in doc_rows:
+            text = f"{title}. {abstract}"
+            has_neg = bool(_CON_NEG.search(text))
+            has_pos = bool(_CON_POS.search(text))
+            if has_pos and not has_neg and pos_doc is None:
+                pos_doc = (did, title, year)
+            elif has_neg and not has_pos and neg_doc is None:
+                neg_doc = (did, title, year)
+            if pos_doc and neg_doc:
+                break
+        if not (pos_doc and neg_doc):
+            continue
+        pair_key = (min(pos_doc[0], neg_doc[0]), max(pos_doc[0], neg_doc[0]))
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        idea = Idea(
+            title=f"Contradiction on {na} + {nb}",
+            statement=(
+                f"Harvested studies disagree on the relationship between '{na}' and "
+                f"'{nb}': [{pos_doc[0]}] ({pos_doc[2]}) reports supporting evidence "
+                f"while [{neg_doc[0]}] ({neg_doc[2]}) reports a null or contradicting result."
+            ),
+            rationale=(
+                f"Positive doc: {pos_doc[1]!r} ({pos_doc[0]}). "
+                f"Contradicting doc: {neg_doc[1]!r} ({neg_doc[0]})."
+            ),
+            operator="contradiction_mine",
+            domain=seed.domain,
+            seed=seed,
+            claim_class=ClaimClass.EMPIRICAL_PUBLIC,
+            structured={"query_terms": [na, nb], "pos_doc": pos_doc[0], "neg_doc": neg_doc[0]},
+            tags=["contradiction", "graph"],
+        )
+        idea.valuation.falsifier = (
+            f"The apparent contradiction between {pos_doc[0]} and {neg_doc[0]} is "
+            f"explained by different endpoints, populations, or experimental conditions."
+        )
+        idea.valuation.next_action = (
+            f"Compare methods and sample sizes of {pos_doc[0]} vs {neg_doc[0]}."
+        )
+        ideas.append(idea)
+        if len(ideas) >= cfg.generate.candidates_per_iteration:
+            break
+    return Generation(ideas=ideas, note=f"{len(ideas)} contradictions")
+
+
+@register("concept_bridge", "deterministic")
+def concept_bridge(store, cfg, llm, seed: Seed) -> Generation:
+    """Bridge canonical `kind='concept'` terms (MeSH, OpenAlex topics, conditions)
+    that have zero direct co-occurrence but share a bridging concept or term."""
+    concept_ids = [
+        r[0] for r in store.conn.execute(
+            "SELECT id FROM term WHERE kind='concept' AND df>=2 ORDER BY df DESC LIMIT 20"
+        ).fetchall()
+    ]
+    if not concept_ids:
+        return Generation(note="no canonical concepts indexed yet")
+    exclude = _proposed_pairs(store)
+    ideas: list[Idea] = []
+    for cid in concept_ids[:5]:
+        bridges = find_bridges(
+            store, seed_term=cid, min_leg_n=2, max_direct_ac=0,
+            limit=cfg.generate.candidates_per_iteration, exclude_pairs=exclude,
+        )
+        for br in bridges:
+            ideas.append(_bridge_to_idea(br, seed, operator="concept_bridge"))
+            exclude.add((min(br.a, br.c), max(br.a, br.c)))
+            if len(ideas) >= cfg.generate.candidates_per_iteration:
+                return Generation(ideas=ideas, note=f"{len(ideas)} concept bridges")
+    return Generation(ideas=ideas, note=f"{len(ideas)} concept bridges")

@@ -2,6 +2,8 @@ identity:
   mailto: you@example.com   # contact address for OpenAlex/Crossref polite pools
 corpus:
   sources: [openalex, arxiv, crossref, wikipedia]   # add s2 if you have a key
+  # biomedical topics: add pubmed, europepmc (incl. bioRxiv/medRxiv preprints)
+  # and clinicaltrials (registered trials catch "drug A for disease C" prior art)
 generate:
   candidates_per_iteration: 5
   domains: []        # empty = whole graph; or e.g. [migraine, vasospasm]

@@ -29,7 +29,7 @@ from . import valuation as val
 from . import verify as verify_mod
 from .corpus import Corpus
 from .graph import index_new_docs
-from .llm import LLM, LLMUnavailable, get_llm
+from .llm import LLM, LLMUnavailable, cosine, get_embedder, get_llm
 from .novelty import screen as screen_novelty
 from .operators.llm_assisted import refine as refine_idea
 from .store import Store
@@ -59,11 +59,24 @@ class IterationResult:
 class Engine:
     def __init__(self, cfg, store: Store | None = None, llm: LLM | None = None):
         self.cfg = cfg
+        self._owns_store = store is None
         self.store = store or Store(cfg.paths.db)
         self.llm = llm or get_llm(cfg, self.store)
         self.corpus = Corpus(cfg, self.store)
         self.bandit = sched.Bandit(self.store, cfg)
+        self.embedder = get_embedder(cfg)
         self.iteration = int(self.store.get_meta("iteration", 0) or 0)
+
+    def close(self) -> None:
+        self.corpus.close()
+        if self._owns_store:
+            self.store.close()
+
+    def __enter__(self) -> "Engine":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ------------------------------------------------------------- domains
 
@@ -118,7 +131,10 @@ class Engine:
 
             if survivors:
                 try:
-                    val.run_tournament(self.store, self.llm, self.cfg, survivors)
+                    anchors = self.store.top_elites(
+                        limit=4, exclude_ids={i.id for i in survivors}
+                    )
+                    val.run_tournament(self.store, self.llm, self.cfg, survivors + anchors)
                 except Exception as exc:
                     # Pairwise ranking is a refinement, not load-bearing — a
                     # tournament failure must never cost the run its scores.
@@ -127,6 +143,8 @@ class Engine:
                     idea.score = self._final_score(idea)
                     sched.update_archive(self.store, idea, self.cfg)
                     self.store.put_idea(idea)  # persist post-tournament score/elo
+                if getattr(self, "_active_harvest", False) or self.cfg.generate.get("active_harvest", False):
+                    self._active_harvest_for(survivors)
 
             # Reward the arm from the best survivor this pull produced (an
             # operator that occasionally produces one great idea among five
@@ -161,6 +179,16 @@ class Engine:
     def _pipeline(self, idea: Idea, result: IterationResult) -> None:
         # 1. Dedup — cheapest possible gate, runs before any network call.
         near = self.store.find_similar_ideas(idea, max_hamming=6, limit=1)
+        if not near and self.embedder.is_semantic:
+            recent = self.store.ideas(order="created_at DESC", limit=60)
+            if recent:
+                v_new = self.embedder.embed_one(idea.text())
+                vecs = self.embedder.embed([r.text() for r in recent])
+                thresh = float(self.cfg.generate.dedup_sim)
+                for r, v_old in zip(recent, vecs):
+                    if r.id != idea.id and cosine(v_new, v_old) >= thresh:
+                        near = [(r.id, 0)]
+                        break
         if near:
             idea.status = Status.DUPLICATE
             idea.tags.append(f"dup_of:{near[0][0]}")
@@ -174,11 +202,13 @@ class Engine:
         # cost on ideas about to be discarded. Deterministic ideas screen on
         # their declared subject terms, which refinement does not change.
         cost_before = idea.cost_usd
+        tokens_before = idea.tokens
         idea.novelty = screen_novelty(self.store, self.corpus, self.llm, idea, self.cfg)
         result.screened += 1
         if idea.novelty.verdict == "known":
             idea.status = Status.KNOWN
             result.cost_usd += idea.cost_usd - cost_before
+            result.tokens += idea.tokens - tokens_before
             self.store.put_idea(idea)
             return
         idea.status = Status.SCREENED
@@ -189,6 +219,7 @@ class Engine:
             if "judged_vacuous" in idea.tags:
                 idea.status = Status.PARKED
                 result.cost_usd += idea.cost_usd - cost_before
+                result.tokens += idea.tokens - tokens_before
                 self.store.put_idea(idea)
                 return
 
@@ -201,6 +232,7 @@ class Engine:
 
         idea.status = Status.REFUTED if idea.best_verdict.value == "refuted" else Status.SURVIVOR
         result.cost_usd += idea.cost_usd - cost_before
+        result.tokens += idea.tokens - tokens_before
         self.store.put_idea(idea)
 
     def _final_score(self, idea: Idea) -> float:
@@ -215,10 +247,25 @@ class Engine:
 
     # ---------------------------------------------------------------- run
 
+    def _active_harvest_for(self, survivors: list[Idea], max_queries: int = 2) -> None:
+        queries: list[str] = []
+        for idea in sorted(survivors, key=lambda i: -i.score):
+            qt = (idea.structured or {}).get("query_terms") if isinstance(idea.structured, dict) else None
+            if qt and len(qt) >= 2:
+                queries.append(f"{qt[0]} {qt[1]}")
+            if len(queries) >= max_queries:
+                break
+        if queries:
+            try:
+                self.harvest(queries, per_query=10)
+            except Exception as exc:
+                log.warning("active harvest failed: %s", exc)
+
     def run(self, *, iterations: int | None = None, seconds: float | None = None,
-            on_step=None) -> list[IterationResult]:
+            on_step=None, active_harvest: bool = False) -> list[IterationResult]:
         """Iterate until either budget is exhausted. Both budgets optional;
         at least one should be set by the caller or this runs forever."""
+        self._active_harvest = active_harvest
         results = []
         deadline = time.monotonic() + seconds if seconds else None
         n = 0

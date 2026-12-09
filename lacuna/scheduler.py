@@ -187,8 +187,8 @@ def descriptor(idea: Idea, cfg) -> dict:
     good", which is the property that makes the archive resist collapsing
     onto one high-scoring theme.
     """
-    bins = cfg.archive.novelty_bins
-    nb = min(bins - 1, int(idea.novelty.score * bins))
+    bins = max(1, cfg.archive.novelty_bins)
+    nb = max(0, min(bins - 1, int(idea.novelty.score * bins)))
     horizon = "fast" if idea.valuation.horizon_days <= 7 else \
         "medium" if idea.valuation.horizon_days <= 60 else "slow"
     return {
@@ -215,7 +215,12 @@ def update_archive(store: Store, idea: Idea, cfg) -> bool:
         "SELECT slot, idea_id, fitness FROM elite WHERE cell=? ORDER BY fitness ASC",
         (cell,),
     ).fetchall()
-    if len(rows) < max_per_cell:
+    existing = next(((s, f) for s, iid, f in rows if iid == idea.id), None)
+    if existing is not None:
+        slot, prev_fit = existing
+        if fitness <= prev_fit:
+            return False
+    elif len(rows) < max_per_cell:
         slot = len(rows)
     else:
         weakest_slot, weakest_idea, weakest_fit = rows[0]

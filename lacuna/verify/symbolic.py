@@ -11,6 +11,7 @@ survived counterexample search reports SUPPORTED at modest confidence, never
 
 from __future__ import annotations
 
+import cmath
 import random
 import re
 
@@ -33,13 +34,57 @@ except ImportError:  # pragma: no cover - sympy is a hard dependency in practice
 _EQ_RE = re.compile(r"([^=<>]{2,120})\s*(=|<=|>=|<|>)\s*([^=<>]{2,120})")
 
 
+_RESERVED_SYMS = frozenset({
+    "e", "pi", "I", "oo", "zoo", "nan",
+    "sin", "cos", "tan", "cot", "sec", "csc",
+    "asin", "acos", "atan", "sinh", "cosh", "tanh",
+    "exp", "log", "ln", "sqrt", "cbrt", "abs", "Abs",
+    "floor", "ceiling", "sign", "factorial", "gamma",
+    "min", "max", "Min", "Max", "Mod",
+})
+
+
+_INT_VARS = frozenset({"n", "m", "k", "i", "j", "p", "q"})
+
+
+def _is_discrete_claim(idea: Idea, free: list[str]) -> bool:
+    dom = (idea.structured.get("domain") if isinstance(idea.structured, dict) else "") or ""
+    if str(dom).lower() in ("int", "integer", "discrete", "nat", "natural"):
+        return True
+    return 1 <= len(free) <= 3 and all(v in _INT_VARS for v in free)
+
+
+def _discrete_enumerate(lhs, rhs, op: str, syms, cfg) -> tuple[tuple | None, int]:
+    """Exhaustively test integer tuples up to `cfg.verify.enumerate_limit`."""
+    from itertools import product
+    limit = max(1, int(cfg.verify.enumerate_limit))
+    n = len(syms)
+    per_var = max(3, int(round(limit ** (1.0 / n))))
+    half = per_var // 2
+    vals = sorted(range(-half, half + 1), key=lambda x: (abs(x), x))
+    tried = 0
+    for combo in product(vals, repeat=n):
+        tried += 1
+        if tried > limit:
+            break
+        if _eval_point(lhs, rhs, op, syms, combo) is False:
+            return combo, tried
+    return None, tried
+
+
 def check(idea: Idea, cfg) -> list[Check]:
     if sympy is None:
         return [Check(verifier="sympy", verdict=Verdict.UNVERIFIABLE,
                       detail="sympy is not installed in this environment")]
 
-    eq_text = (idea.structured.get("equation")
-              if isinstance(idea.structured, dict) else None) or _extract_equation(idea)
+    raw_eq = idea.structured.get("equation") if isinstance(idea.structured, dict) else None
+    if isinstance(raw_eq, str):
+        m = _EQ_RE.search(raw_eq)
+        eq_text = (m.group(1).strip(), m.group(2), m.group(3).strip()) if m else None
+    elif isinstance(raw_eq, (tuple, list)) and len(raw_eq) == 3:
+        eq_text = (str(raw_eq[0]), str(raw_eq[1]), str(raw_eq[2]))
+    else:
+        eq_text = _extract_equation(idea)
     if not eq_text:
         return [Check(verifier="sympy", verdict=Verdict.UNVERIFIABLE,
                       detail="no parseable formal expression found in this idea; "
@@ -48,8 +93,8 @@ def check(idea: Idea, cfg) -> list[Check]:
 
     lhs_s, op, rhs_s = eq_text
     try:
-        free = sorted({s for s in re.findall(r"\b[a-zA-Z]\w*\b", lhs_s + rhs_s)
-                      if s not in ("e", "pi", "I", "oo")})
+        free = sorted({s for s in re.findall(r"\b[a-zA-Z]\w*\b", lhs_s + " " + rhs_s)
+                      if s not in _RESERVED_SYMS})
         syms = symbols(" ".join(free)) if free else ()
         if not isinstance(syms, tuple):
             syms = (syms,)
@@ -68,6 +113,26 @@ def check(idea: Idea, cfg) -> list[Check]:
                       detail=f"{n_free} free variables — counterexample search "
                              f"is unreliable at this dimensionality without a "
                              f"domain-specific sampler")]
+
+    if _is_discrete_claim(idea, free):
+        ce, tried = _discrete_enumerate(lhs, rhs, op, syms, cfg)
+        if ce is not None:
+            return [Check(
+                verifier="sympy.enumerate", verdict=Verdict.REFUTED,
+                confidence=0.95,
+                detail=f"integer counterexample found at {dict(zip(free, ce))}",
+                counterexample=str(dict(zip(free, ce))),
+            )]
+        if op == "=":
+            diff = sympy.simplify(lhs - rhs)
+            if diff == 0:
+                return [Check(verifier="sympy.simplify", verdict=Verdict.SUPPORTED,
+                              confidence=0.98,
+                              detail="lhs - rhs simplifies to exactly 0: proven equal")]
+        return [Check(
+            verifier="sympy.enumerate", verdict=Verdict.SUPPORTED, confidence=0.7,
+            detail=f"no counterexample in {tried} integer tuples over {n_free} variable(s)",
+        )]
 
     ce = _counterexample_search(lhs, rhs, op, syms, cfg)
     if ce is not None:
@@ -98,6 +163,7 @@ def check(idea: Idea, cfg) -> list[Check]:
 def _check_ground(lhs, rhs, op: str) -> Check:
     """No free variables: this is a single numeric/symbolic fact, exactly
     decidable by simplification."""
+    diff = None
     try:
         diff = sympy.simplify(lhs - rhs)
         val = complex(diff) if diff.is_number else None
@@ -105,14 +171,22 @@ def _check_ground(lhs, rhs, op: str) -> Check:
         val = None
     if op == "=":
         ok = (diff == 0) if val is None else abs(val) < 1e-9
-    elif op == "<":
-        ok = bool(lhs < rhs) if diff.is_number else False
-    elif op == ">":
-        ok = bool(lhs > rhs) if diff.is_number else False
-    elif op == "<=":
-        ok = bool(lhs <= rhs) if diff.is_number else False
     else:
-        ok = bool(lhs >= rhs) if diff.is_number else False
+        try:
+            is_num = bool(diff is not None and diff.is_number)
+            if op == "<":
+                ok = bool(lhs < rhs) if is_num else False
+            elif op == ">":
+                ok = bool(lhs > rhs) if is_num else False
+            elif op == "<=":
+                ok = bool(lhs <= rhs) if is_num else False
+            else:
+                ok = bool(lhs >= rhs) if is_num else False
+        except TypeError:
+            return Check(
+                verifier="sympy.ground", verdict=Verdict.INCONCLUSIVE,
+                confidence=0.2, detail=f"could not decide ground relation: {lhs} {op} {rhs}",
+            )
     return Check(
         verifier="sympy.ground", verdict=Verdict.SUPPORTED if ok else Verdict.REFUTED,
         confidence=0.95, detail=f"ground truth check: {lhs} {op} {rhs} -> {ok}",
@@ -150,10 +224,12 @@ def _counterexample_search(lhs, rhs, op: str, syms, cfg) -> tuple | None:
 def _eval_point(lhs, rhs, op: str, syms, combo) -> bool | None:
     subs = dict(zip(syms, combo))
     try:
-        lv = complex(lhs.evalf(subs=subs))
-        rv = complex(rhs.evalf(subs=subs))
+        lv = complex(lhs.subs(subs).evalf())
+        rv = complex(rhs.subs(subs).evalf())
     except (TypeError, ZeroDivisionError, ValueError):
         return None  # undefined at this point; not a counterexample
+    if not (cmath.isfinite(lv) and cmath.isfinite(rv)):
+        return None  # nan/inf is undefined, not a counterexample
     if abs(lv.imag) > 1e-6 or abs(rv.imag) > 1e-6:
         return None  # left the real domain; inconclusive at this point
     lv, rv = lv.real, rv.real

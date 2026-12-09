@@ -65,6 +65,11 @@ def check(store: Store, idea: Idea, cfg) -> list[Check]:
         if _SUPPORT.search(d.abstract):
             support += 1
 
+    if strongest is None:
+        return [Check(
+            verifier="corpus", verdict=Verdict.INCONCLUSIVE, confidence=0.2,
+            detail="matching documents were not found in the local store",
+        )]
     detail = (
         f"top corpus match: [{strongest.source}:{strongest.year}] "
         f"{strongest.title!r}. Of the top {min(5, len(hits))} matches, "

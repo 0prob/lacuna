@@ -45,7 +45,8 @@ def _engine(args) -> Engine:
 def cmd_init(args) -> int:
     cfg = load(args.root)
     ensure_dirs(cfg)
-    store = Store(cfg.paths.db)
+    with Store(cfg.paths.db):
+        pass
     print(f"Initialized Lacuna at {cfg.root}")
     print(f"  db:     {cfg.paths.db}")
     print(f"  cache:  {cfg.paths.cache_db}")
@@ -59,7 +60,11 @@ def cmd_init(args) -> int:
 def cmd_doctor(args) -> int:
     cfg = load(args.root)
     ensure_dirs(cfg)
-    store = Store(cfg.paths.db)
+    with Store(cfg.paths.db) as store:
+        return _run_doctor(cfg, store)
+
+
+def _run_doctor(cfg, store: Store) -> int:
     llm = get_llm(cfg, store)
     print(f"Lacuna v{__version__}  root={cfg.root}")
     print(f"\nLLM backends (configured order: {cfg.llm.backends}):")
@@ -71,18 +76,23 @@ def cmd_doctor(args) -> int:
         print("  -> no live LLM backend. Lacuna runs fully on deterministic operators "
              "(abc_bridge, isolated_gap, morphological_combo); LLM-assisted operators "
              "and the judge panel are disabled but nothing crashes.")
-    print(f"\nCorpus sources: {list(cfg.corpus.sources)}")
+    print(f"\nCorpus sources (active: {list(cfg.corpus.sources)}):")
+    active_sources = set(cfg.corpus.sources)
     import urllib.request
     for name, url in [("arxiv", "https://export.arxiv.org/api/query?search_query=all:test&max_results=1"),
                       ("openalex", "https://api.openalex.org/works?per-page=1"),
                       ("crossref", "https://api.crossref.org/works?rows=1"),
-                      ("wikipedia", "https://en.wikipedia.org/w/api.php?action=query&format=json")]:
+                      ("wikipedia", "https://en.wikipedia.org/w/api.php?action=query&format=json"),
+                      ("pubmed", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?db=pubmed&retmode=json"),
+                      ("europepmc", "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=test&pageSize=1&format=json"),
+                      ("clinicaltrials", "https://clinicaltrials.gov/api/v2/version")]:
+        tag = "active" if name in active_sources else "optional"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": cfg.identity.user_agent})
             with urllib.request.urlopen(req, timeout=8) as r:
-                print(f"  {name:12s} reachable (HTTP {r.status})")
+                print(f"  {name:14s} [{tag:8s}] reachable (HTTP {r.status})")
         except Exception as exc:
-            print(f"  {name:12s} UNREACHABLE ({exc})")
+            print(f"  {name:14s} [{tag:8s}] UNREACHABLE ({exc})")
     s = store.summary()
     print(f"\nStore: {cfg.paths.db}")
     print(f"  {s['docs']} docs | {s['terms']} terms | {s['cooc_pairs']} co-occurrence "
@@ -117,7 +127,8 @@ def cmd_run(args) -> int:
              f"surv={r.survivors:2d} promoted={r.promoted:2d} ${r.cost_usd:.4f} "
              f"{r.seconds:5.1f}s  {r.note}")
 
-    results = eng.run(iterations=args.iterations, seconds=args.seconds, on_step=on_step)
+    results = eng.run(iterations=args.iterations, seconds=args.seconds, on_step=on_step,
+                      active_harvest=args.active_harvest)
     elapsed = time.time() - t0
     total_ideas = sum(r.generated for r in results)
     total_survivors = sum(r.survivors for r in results)
@@ -207,9 +218,42 @@ def cmd_status(args) -> int:
     return 0
 
 
+_RATINGS = {
+    "useful":    (0.95, "promoted"),
+    "promising": (0.75, "survivor"),
+    "trivial":   (0.10, "parked"),
+    "known":     (0.02, "known"),
+    "wrong":     (0.05, "refuted"),
+}
+
+
+def cmd_rate(args) -> int:
+    from .types import Status
+    eng = _engine(args)
+    idea = eng.store.get_idea(args.idea_id, with_evidence=False)
+    if idea is None:
+        print(f"no such idea: {args.idea_id}", file=sys.stderr)
+        return 1
+    reward, status_val = _RATINGS[args.rating]
+    idea.status = Status(status_val)
+    tag = f"human:{args.rating}"
+    if tag not in idea.tags:
+        idea.tags.append(tag)
+    eng.store.put_idea(idea)
+    eng.store.event("human_rating", ref=idea.id, rating=args.rating,
+                    reward=reward, note=args.note or "")
+    arm = eng.store.get_arm(idea.arm) if idea.arm else None
+    if arm is not None:
+        eng.bandit.update(arm, reward, 0.0, idea.iteration,
+                          idea_id=idea.id, source="human_rating", rating=args.rating)
+    print(f"rated {idea.id} -> {args.rating} (status={idea.status.value}, reward={reward:.2f})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lacuna", description="Lacuna discovery engine")
     p.add_argument("--root", default=None, help="working directory (default: auto-detect)")
+    p.add_argument("--debug", action="store_true", help="re-raise exceptions with traceback")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init").set_defaults(fn=cmd_init)
@@ -232,6 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--arxiv-feed", nargs="*", default=None,
                    help="arXiv category codes to pull fresh listings from before running, "
                         "e.g. cs.LG q-bio.NC")
+    r.add_argument("--active-harvest", action="store_true",
+                   help="harvest targeted literature for top surviving bridge endpoints")
     r.set_defaults(fn=cmd_run)
 
     d = sub.add_parser("digest")
@@ -253,6 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--n", type=int, default=3)
     b.add_argument("--k", type=int, default=50)
     b.set_defaults(fn=cmd_backtest)
+
+    rt = sub.add_parser("rate", help="record human feedback on an idea and update its arm")
+    rt.add_argument("idea_id")
+    rt.add_argument("rating", choices=sorted(_RATINGS))
+    rt.add_argument("--note", default="")
+    rt.set_defaults(fn=cmd_rate)
 
     return p
 

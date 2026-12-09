@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,10 @@ DEFAULTS: dict[str, Any] = {
         "crossref_min_interval_s": 0.25,
         "s2_min_interval_s": 3.0,      # unauthenticated S2 429s aggressively
         "wikipedia_min_interval_s": 0.2,
+        "pubmed_min_interval_s": 0.34,      # NCBI: 3 req/s anonymous (10/s with a key)
+        "europepmc_min_interval_s": 0.2,
+        "clinicaltrials_min_interval_s": 1.25,  # ~50 req/min per ClinicalTrials.gov
+        "ncbi_api_key": "",            # user config / env only; also read from NCBI_API_KEY
         "cache_ttl_days": 30,
         "harvest_batch": 200,
         "max_abstract_chars": 4000,
@@ -229,8 +234,16 @@ def _read_file(path: Path) -> dict:
     if path.suffix in (".yaml", ".yml"):
         if yaml is None:
             raise RuntimeError(f"{path} is YAML but PyYAML is unavailable")
-        return yaml.safe_load(text) or {}
-    return json.loads(text or "{}")
+        data = yaml.safe_load(text) or {}
+    else:
+        data = json.loads(text or "{}")
+    if not isinstance(data, dict):
+        import logging
+        logging.getLogger("lacuna.config").warning(
+            "ignoring %s: top-level config must be a mapping", path
+        )
+        return {}
+    return data
 
 
 # A project file is auto-discovered by walking up from the current directory,
@@ -261,13 +274,24 @@ PROJECT_MAX: dict[tuple[str, str], float] = {
     ("valuation", "comparisons_per_iteration"): 32,
 }
 
+PROJECT_MIN: dict[tuple[str, str], float] = {
+    ("llm", "max_tokens"): 16, ("corpus", "harvest_batch"): 1,
+    ("corpus", "max_abstract_chars"): 100, ("verify", "counterexample_samples"): 10,
+    ("verify", "judge_panel"): 1, ("generate", "candidates_per_iteration"): 1,
+    ("novelty", "queries_per_idea"): 1, ("novelty", "hits_per_query"): 1,
+    ("novelty", "known_sim"): 0.0, ("novelty", "unfound_sim"): 0.0,
+    ("valuation", "comparisons_per_iteration"): 0,
+}
+
 
 def _type_ok(value, default) -> bool:
     if default is None:
         return isinstance(value, (str, int, float)) and not isinstance(value, bool)
     if isinstance(default, bool):
         return isinstance(value, bool)
-    if isinstance(default, (int, float)):
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(default, float):
         return isinstance(value, (int, float)) and not isinstance(value, bool)
     return isinstance(value, type(default))
 
@@ -292,10 +316,19 @@ def _filter_project(data: dict, source: str) -> dict:
                 log.warning("ignoring %s.%s from %s: unknown key or wrong type",
                             section, key, source)
                 continue
-            cap = PROJECT_MAX.get((section, key))
-            if cap is not None and value > cap:
-                log.warning("clamping %s.%s=%s from %s to %s", section, key, value, source, cap)
-                value = type(value)(cap)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if not math.isfinite(value):
+                    log.warning("ignoring non-finite %s.%s=%s from %s",
+                                section, key, value, source)
+                    continue
+                floor = PROJECT_MIN.get((section, key))
+                if floor is not None and value < floor:
+                    log.warning("clamping %s.%s=%s from %s to %s", section, key, value, source, floor)
+                    value = type(value)(floor)
+                cap = PROJECT_MAX.get((section, key))
+                if cap is not None and value > cap:
+                    log.warning("clamping %s.%s=%s from %s to %s", section, key, value, source, cap)
+                    value = type(value)(cap)
             out.setdefault(section, {})[key] = value
     return out
 

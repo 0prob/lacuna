@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 
 from .corpus import Corpus
-from .llm import LLMUnavailable
+from .llm import LLMUnavailable, cosine, get_embedder
 from .store import Store
 from .types import Idea, Novelty, NoveltyProbe, Verdict
 from .util import get_logger, reciprocal_rank_fusion, tokens, truncate
@@ -141,6 +141,42 @@ def _containment(subject: list[str], doc_text: str) -> float:
     return hits / len(subject)
 
 
+def _window_containment(subject: list[str], doc_text: str, window_words: int = 25) -> float:
+    """Best fraction of `subject` terms co-occurring within a local token window."""
+    if not subject:
+        return 0.0
+    if len(subject) == 1:
+        return _containment(subject, doc_text)
+    stemmed = [_stem(w) for w in tokens(doc_text, min_chars=2)]
+    if not stemmed:
+        return 0.0
+    if len(stemmed) <= window_words:
+        return _containment(subject, doc_text)
+    term_words = [[_stem(w) for w in (tokens(t, min_chars=2) or [t])] for t in subject]
+    best = 0.0
+    step = max(1, window_words // 3)
+    for start in range(0, len(stemmed), step):
+        win = " " + " ".join(stemmed[start : start + window_words]) + " "
+        hits = sum(
+            1 for words in term_words
+            if f" {' '.join(words)} " in win or all(f" {w} " in win for w in words)
+        )
+        best = max(best, hits / len(subject))
+        if best >= 1.0:
+            return 1.0
+    return best
+
+
+def _proximity_sim(subject: list[str], doc_text: str, known_sim: float) -> float:
+    """Full-text containment discounted when terms never appear near each other."""
+    sim = _containment(subject, doc_text)
+    if len(subject) >= 2 and sim >= known_sim:
+        prox = _window_containment(subject, doc_text)
+        if prox < known_sim:
+            sim = min(sim, max(0.0, known_sim - 0.15))
+    return sim
+
+
 def _stem(word: str) -> str:
     """Plural folding only ("nitrates" -> "nitrate"). A miss here is a false
     novelty claim, which is the failure this module exists to prevent."""
@@ -164,14 +200,62 @@ def screen(store: Store, corpus: Corpus, llm, idea: Idea, cfg) -> Novelty:
     hits_per_query = cfg.novelty.hits_per_query
 
     subject = _subject_terms(idea)
+    known_sim = cfg.novelty.known_sim
+    unfound_sim = cfg.novelty.unfound_sim
+
+    # 1. Local-corpus pre-screen: abort before spending network or LLM budget
+    # if prior art is already sitting in the local ledger.
+    local_best = 0.0
+    local_top: list[dict] = []
+    local_hits = store.search_docs(" ".join(subject), limit=5) if subject else []
+    if local_hits:
+        for doc_id, _ in local_hits:
+            d = store.get_doc(doc_id)
+            if not d:
+                continue
+            sim = _proximity_sim(subject, d.text(), known_sim)
+            entry = {
+                "id": d.id, "title": d.title, "year": d.year,
+                "sim": round(sim, 3), "url": d.url, "source": d.source,
+            }
+            local_top.append(entry)
+            if d.id not in hit_meta or hit_meta[d.id]["sim"] < sim:
+                hit_meta[d.id] = entry
+        local_top.sort(key=lambda h: -h["sim"])
+        local_best = local_top[0]["sim"] if local_top else 0.0
+        probes.append(NoveltyProbe(
+            query=" ".join(subject), source="local_corpus",
+            n_hits=len(local_top), top_sim=local_best, top_hits=local_top[:5],
+        ))
+        if local_best >= known_sim:
+            return Novelty(
+                score=max(0.02, 0.35 - (local_best - known_sim)),
+                lo=0.0, hi=0.45,
+                nearest=local_top[:8], probes=probes,
+                sources_searched=["local_corpus"],
+                verdict="known",
+                note=(f"strong match (sim={local_best:.2f}) found in local corpus "
+                      f"before external probing"),
+            )
+
+    embedder = get_embedder(cfg)
+    idea_vec = embedder.embed_one(idea.text()) if embedder.is_semantic else []
+
     sources = list(cfg.corpus.sources)  # opt-in only; s2 is excluded unless configured
     for q in queries:
         results = corpus.search(q, sources=sources, limit=hits_per_query)
         for source_name, docs in results.items():
             ranking = []
             top_hits = []
-            for d in docs:
-                sim = _containment(subject, d.text())
+            doc_vecs = (
+                embedder.embed([d.text() for d in docs])
+                if (embedder.is_semantic and docs) else []
+            )
+            for idx, d in enumerate(docs):
+                sim = _proximity_sim(subject, d.text(), known_sim)
+                if doc_vecs and idea_vec:
+                    sem = cosine(idea_vec, doc_vecs[idx])
+                    sim = max(sim, sem * 0.9)
                 ranking.append(d.id)
                 top_hits.append({
                     "id": d.id, "title": d.title, "year": d.year,
@@ -180,10 +264,11 @@ def screen(store: Store, corpus: Corpus, llm, idea: Idea, cfg) -> Novelty:
                 if d.id not in hit_meta or hit_meta[d.id]["sim"] < sim:
                     hit_meta[d.id] = top_hits[-1]
             top_hits.sort(key=lambda h: -h["sim"])
+            err = corpus.last_error(source_name) if hasattr(corpus, "last_error") else ""
             probes.append(NoveltyProbe(
                 query=q, source=source_name, n_hits=len(docs),
                 top_sim=top_hits[0]["sim"] if top_hits else 0.0,
-                top_hits=top_hits[:5],
+                top_hits=top_hits[:5], error=err,
             ))
             if ranking:
                 rankings.append(ranking)
@@ -191,16 +276,17 @@ def screen(store: Store, corpus: Corpus, llm, idea: Idea, cfg) -> Novelty:
     fused = reciprocal_rank_fusion(rankings, k=cfg.novelty.rrf_k)
     top_fused = sorted(fused.items(), key=lambda kv: -kv[1])[:10]
     nearest = [hit_meta[doc_id] for doc_id, _ in top_fused if doc_id in hit_meta]
+    if not nearest and local_top:
+        nearest = local_top[:8]
 
-    lexical_best = max((h["sim"] for h in nearest), default=0.0)
-    sources_searched = sorted({p.source for p in probes})
-    n_real_probes = sum(1 for p in probes if p.n_hits > 0 or not p.error)
+    lexical_best = max(local_best, max((h["sim"] for h in nearest), default=0.0))
+    ext_probes = [p for p in probes if p.source != "local_corpus"]
+    sources_searched = sorted({p.source for p in ext_probes if not p.error})
+    n_real_probes = sum(1 for p in ext_probes if not p.error)
 
     novelty = Novelty(probes=probes, sources_searched=sources_searched,
                       nearest=nearest[:8])
 
-    known_sim = cfg.novelty.known_sim
-    unfound_sim = cfg.novelty.unfound_sim
     searched_well = len(sources_searched) >= cfg.novelty.min_sources_agree and \
         n_real_probes >= 4
 
@@ -229,7 +315,7 @@ def screen(store: Store, corpus: Corpus, llm, idea: Idea, cfg) -> Novelty:
     # Confidence interval width shrinks with real search coverage — a verdict
     # from one probe on one source is not the same claim as one from twelve
     # probes across four sources, even at an identical point estimate.
-    coverage = min(1.0, len(probes) / max(1, cfg.novelty.queries_per_idea * 2))
+    coverage = min(1.0, n_real_probes / max(1, cfg.novelty.queries_per_idea * 2))
     half_width = 0.35 * (1.0 - coverage) + 0.05
     novelty.lo = max(0.0, novelty.score - half_width)
     novelty.hi = min(1.0, novelty.score + half_width)

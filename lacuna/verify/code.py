@@ -11,7 +11,9 @@ merely doesn't crash gets INCONCLUSIVE, not SUPPORTED.
 
 from __future__ import annotations
 
+import math
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,28 @@ except Exception:
     pass
 sys.path = [p for p in sys.path if p]  # keep stdlib only; no repo-relative imports
 """
+
+
+_NET_PREFIX: list[str] | None = None
+
+
+def _net_sandbox_prefix() -> list[str]:
+    """Return a network-namespace isolation prefix when available and permitted."""
+    global _NET_PREFIX
+    if _NET_PREFIX is not None:
+        return _NET_PREFIX
+    for cand in (["unshare", "-r", "-n"], ["bwrap", "--unshare-net", "--"]):
+        if not shutil.which(cand[0]):
+            continue
+        try:
+            probe = cand + ["true"] if cand[0] != "bwrap" else ["bwrap", "--unshare-net", "true"]
+            if subprocess.run(probe, capture_output=True, timeout=3).returncode == 0:
+                _NET_PREFIX = cand
+                return _NET_PREFIX
+        except Exception:
+            pass
+    _NET_PREFIX = []
+    return _NET_PREFIX
 
 
 def check(idea: Idea, cfg) -> list[Check]:
@@ -55,8 +79,9 @@ def check(idea: Idea, cfg) -> list[Check]:
         script = Path(td) / "candidate.py"
         script.write_text(preamble + "\n" + code, encoding="utf-8")
         try:
+            cmd = _net_sandbox_prefix() + [sys.executable, "-I", "-S", str(script)]
             proc = subprocess.run(
-                [sys.executable, "-I", "-S", str(script)],  # isolated, no site pkgs
+                cmd,  # isolated, no site pkgs, net-namespaced when permitted
                 capture_output=True, text=True, timeout=timeout + 2, cwd=td,
                 env={"PATH": "/usr/bin:/bin"},  # no network-capable env vars leak in
             )
@@ -86,13 +111,18 @@ def check(idea: Idea, cfg) -> list[Check]:
             artifact=truncate(proc.stdout, 2000),
         )]
     if baseline is not None:
-        beat = score > float(baseline)
-        return [Check(
-            verifier="sandbox.scored", verdict=Verdict.SUPPORTED if beat else Verdict.REFUTED,
-            confidence=0.8,
-            detail=f"score={score} baseline={baseline} beat_baseline={beat}",
-            artifact=truncate(proc.stdout, 2000),
-        )]
+        try:
+            base_val = float(baseline)
+        except (TypeError, ValueError):
+            base_val = float("nan")
+        if math.isfinite(base_val):
+            beat = score > base_val
+            return [Check(
+                verifier="sandbox.scored", verdict=Verdict.SUPPORTED if beat else Verdict.REFUTED,
+                confidence=0.8,
+                detail=f"score={score} baseline={base_val} beat_baseline={beat}",
+                artifact=truncate(proc.stdout, 2000),
+            )]
     return [Check(
         verifier="sandbox.scored", verdict=Verdict.SUPPORTED, confidence=0.5,
         detail=f"candidate ran and reported score={score}; no baseline supplied "
@@ -105,7 +135,9 @@ def _extract_score(stdout: str) -> float | None:
     for line in reversed(stdout.strip().splitlines()):
         if line.strip().startswith("SCORE="):
             try:
-                return float(line.strip().split("=", 1)[1])
+                val = float(line.strip().split("=", 1)[1])
+                if math.isfinite(val):
+                    return val
             except ValueError:
                 continue
     return None

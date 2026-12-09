@@ -24,13 +24,14 @@ Method:
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Sequence
 
 from .store import Store, _row_to_doc
 from .types import Doc
-from .util import get_logger, ngrams, tokens
+from .util import STOPWORDS, get_logger, ngrams, norm_ws, tokens
 
 log = get_logger("lacuna.graph")
 
@@ -46,16 +47,29 @@ def index_doc(store: Store, doc: Doc, cfg) -> int:
     statements was the dominant cost of harvesting.
     """
     words = tokens(doc.text(), min_chars=cfg.terms.min_term_chars)
-    if not words:
-        return 0
-    counts = Counter(ngrams(words[:400], cfg.terms.ngram_max))
+    counts = Counter(ngrams(words[:400], cfg.terms.ngram_max)) if words else Counter()
     top = counts.most_common(cfg.terms.max_terms_per_doc)
+    concept_entries: list[tuple[str, float]] = []
+    for c in (doc.concepts or []):
+        cname = norm_ws(str(c.get("name", ""))).lower() if isinstance(c, dict) else ""
+        if len(cname) >= cfg.terms.min_term_chars and cname not in STOPWORDS:
+            concept_entries.append((cname, 1.0 + float(c.get("score") or 0.5)))
+    if not top and not concept_entries:
+        return 0
     year = doc.year or 0
     with store.tx() as c:
-        rows = []
+        term_weights: dict[int, float] = {}
+        name_to_tid: dict[str, int] = {}
         for term, n in top:
             weight = n * (1.0 + 0.15 * term.count(" "))
-            rows.append((store.term_id(term, year=year), weight))
+            tid = store.term_id(term, kind="ngram", year=year)
+            term_weights[tid] = max(term_weights.get(tid, 0.0), weight)
+            name_to_tid[term] = tid
+        for cname, weight in concept_entries:
+            tid = store.term_id(cname, kind="concept", year=year)
+            term_weights[tid] = max(term_weights.get(tid, 0.0), weight)
+            name_to_tid[cname] = tid
+        rows = list(term_weights.items())
         c.executemany(
             "INSERT INTO doc_term(doc_id,term_id,weight) VALUES(?,?,?) "
             "ON CONFLICT(doc_id,term_id) DO UPDATE SET weight=excluded.weight",
@@ -64,14 +78,28 @@ def index_doc(store: Store, doc: Doc, cfg) -> int:
         tids = sorted({tid for tid, _ in rows})
         pairs = [(tids[i], tids[j]) for i in range(len(tids))
                  for j in range(i + 1, len(tids))]
+        sent_pairs: set[tuple[int, int]] = set()
+        for sent in _SENT_SPLIT.split(doc.text()):
+            s_words = tokens(sent, min_chars=cfg.terms.min_term_chars)
+            if not s_words:
+                continue
+            s_tids = sorted({
+                name_to_tid[g]
+                for g in ngrams(s_words, cfg.terms.ngram_max)
+                if g in name_to_tid
+            })
+            for i in range(len(s_tids)):
+                for j in range(i + 1, len(s_tids)):
+                    sent_pairs.add((s_tids[i], s_tids[j]))
         c.executemany(
-            "INSERT INTO cooc(a,b,n,first_year,last_year) VALUES(?,?,1,?,?) "
+            "INSERT INTO cooc(a,b,n,sent_n,first_year,last_year) VALUES(?,?,1,?,?,?) "
             "ON CONFLICT(a,b) DO UPDATE SET n=cooc.n+1, "
+            "sent_n=cooc.sent_n+excluded.sent_n, "
             "first_year=CASE WHEN excluded.first_year>0 AND "
             "(cooc.first_year=0 OR excluded.first_year<cooc.first_year) "
             "THEN excluded.first_year ELSE cooc.first_year END, "
             "last_year=MAX(cooc.last_year, excluded.last_year)",
-            [(a, b, year, year) for a, b in pairs],
+            [(a, b, 1 if (a, b) in sent_pairs else 0, year, year) for a, b in pairs],
         )
         if year:
             c.executemany(
@@ -145,6 +173,7 @@ class Neighbor:
     n: int             # co-occurrence count (as of the queried year, if any)
     first_year: int
     last_year: int
+    sent_n: int = 0
 
 
 def neighbors(store: Store, term_id: int, *, min_n: int = 2,
@@ -152,22 +181,23 @@ def neighbors(store: Store, term_id: int, *, min_n: int = 2,
     """Terms co-occurring with `term_id`. With `year_max`, counts come from
     `cooc_year` and include only documents published on or before that year."""
     if year_max:
-        sql = ("SELECT other, SUM(n), MIN(year), MAX(year) FROM ("
+        sql = ("SELECT other, SUM(n), MIN(year), MAX(year), 0 AS sent_n FROM ("
                " SELECT b AS other, n, year FROM cooc_year WHERE a=? AND year<=?"
                " UNION ALL"
                " SELECT a AS other, n, year FROM cooc_year WHERE b=? AND year<=?"
                ") GROUP BY other HAVING SUM(n)>=? ORDER BY SUM(n) DESC LIMIT ?")
         args = (term_id, year_max, term_id, year_max, min_n, limit)
     else:
-        sql = ("SELECT other, n, first_year, last_year FROM ("
-               " SELECT b AS other, n, first_year, last_year FROM cooc WHERE a=?"
+        sql = ("SELECT other, n, first_year, last_year, sent_n FROM ("
+               " SELECT b AS other, n, first_year, last_year, sent_n FROM cooc WHERE a=?"
                " UNION ALL"
-               " SELECT a AS other, n, first_year, last_year FROM cooc WHERE b=?"
+               " SELECT a AS other, n, first_year, last_year, sent_n FROM cooc WHERE b=?"
                ") WHERE n>=? ORDER BY n DESC LIMIT ?")
         args = (term_id, term_id, min_n, limit)
     rows = store.conn.execute(sql, args).fetchall()
     names = store.term_names([r[0] for r in rows])
-    return [Neighbor(r[0], names.get(r[0], ""), int(r[1]), int(r[2] or 0), int(r[3] or 0))
+    return [Neighbor(r[0], names.get(r[0], ""), int(r[1]), int(r[2] or 0),
+                     int(r[3] or 0), int(r[4] or 0))
             for r in rows]
 
 
@@ -195,13 +225,14 @@ def npmi(n_xy: int, df_x: int, df_y: int, n_docs: int) -> float:
     """Normalized pointwise mutual information in [-1, 1]. 0 = independent,
     1 = always together. Insensitive to how common each term is on its own,
     which is precisely why it suppresses hub vocabulary."""
-    if n_xy <= 0 or df_x <= 0 or df_y <= 0:
+    if n_xy <= 0 or df_x <= 0 or df_y <= 0 or n_docs <= 0:
         return -1.0
     p_xy = n_xy / n_docs
     p_x, p_y = df_x / n_docs, df_y / n_docs
     if p_xy >= 1.0:
         return 1.0
-    return math.log(p_xy / (p_x * p_y)) / -math.log(p_xy)
+    val = math.log(p_xy / (p_x * p_y)) / -math.log(p_xy)
+    return max(-1.0, min(1.0, val))
 
 
 def direct_cooc(conn, a: int, b: int, year_max: int | None = None) -> int:
@@ -248,6 +279,9 @@ class Bridge:
     npmi_bc: float = 0.0
     ab_docs: list[str] = field(default_factory=list)
     bc_docs: list[str] = field(default_factory=list)
+    ab_polarity: str = "neutral"
+    bc_polarity: str = "neutral"
+    sentence_coocs: int = 0
 
 
 def find_bridges(store: Store, *, seed_term: int | None = None,
@@ -305,7 +339,8 @@ def find_bridges(store: Store, *, seed_term: int | None = None,
                 direct = direct_cooc(conn, a.term_id, c.term_id, year_max)
                 if direct > max_direct_ac:
                     continue
-                strength = math.sqrt(s_ab * s_bc) * math.log1p(min(a.n, c.n))
+                sent_bonus = 1.0 + 0.15 * math.log1p(min(a.sent_n, c.sent_n))
+                strength = math.sqrt(s_ab * s_bc) * math.log1p(min(a.n, c.n)) * sent_bonus
                 prev = best.get(key)
                 if prev is None or strength > prev.strength:
                     best[key] = Bridge(
@@ -330,17 +365,64 @@ def find_bridges(store: Store, *, seed_term: int | None = None,
         if len(out) >= limit:
             break
     for br in out:
-        br.ab_docs = _docs_for_pair(conn, br.a, br.b, limit=3)
-        br.bc_docs = _docs_for_pair(conn, br.b, br.c, limit=3)
+        br.ab_docs, ab_sent, br.ab_polarity = _leg_evidence(
+            conn, br.a, br.b, br.a_name, br.b_name, year_max=year_max, limit=3
+        )
+        br.bc_docs, bc_sent, br.bc_polarity = _leg_evidence(
+            conn, br.b, br.c, br.b_name, br.c_name, year_max=year_max, limit=3
+        )
+        br.sentence_coocs = ab_sent + bc_sent
     return out
 
 
-def _docs_for_pair(conn, a: int, b: int, limit: int = 3) -> list[str]:
-    rows = conn.execute(
-        "SELECT dt1.doc_id FROM doc_term dt1 JOIN doc_term dt2 "
-        "ON dt1.doc_id = dt2.doc_id WHERE dt1.term_id=? AND dt2.term_id=? LIMIT ?",
-        (a, b, limit),
-    ).fetchall()
+_SENT_SPLIT = re.compile(r"[.!?]+\s+")
+_LEG_NEG = re.compile(
+    r"\b(no evidence|does not|did not|failed to|no significant|inhibit[s]?|suppress(?:es|ed)?|"
+    r"reduce[sd]?|lower[s]?|prevent[s]?|contrary to)\b", re.I)
+_LEG_POS = re.compile(
+    r"\b(increas(?:e|es|ed)|promot(?:e|es|ed)|induc(?:e|es|ed)|caus(?:e|es|ed)|"
+    r"enhanc(?:e|es|ed)|correlat(?:e|es|ed)|associat(?:e|es|ed)|treat[s]?|reliev(?:e|es|ed))\b", re.I)
+
+
+def _leg_evidence(conn, a: int, b: int, name_a: str, name_b: str, *,
+                  year_max: int | None = None, limit: int = 3) -> tuple[list[str], int, str]:
+    doc_ids = _docs_for_pair(conn, a, b, year_max=year_max, limit=limit)
+    if not doc_ids:
+        return [], 0, "neutral"
+    qs = ",".join("?" * len(doc_ids))
+    rows = conn.execute(f"SELECT title, abstract FROM doc WHERE id IN ({qs})", doc_ids).fetchall()
+    sent_hits = pos = neg = 0
+    na, nb = name_a.lower(), name_b.lower()
+    for title, abstract in rows:
+        text = f"{title or ''}. {abstract or ''}"
+        for sent in _SENT_SPLIT.split(text):
+            low = sent.lower()
+            if na in low and nb in low:
+                sent_hits += 1
+                if _LEG_NEG.search(low):
+                    neg += 1
+                elif _LEG_POS.search(low):
+                    pos += 1
+    polarity = "negate" if neg > pos else ("support" if pos > neg else "neutral")
+    return doc_ids, sent_hits, polarity
+
+
+def _docs_for_pair(conn, a: int, b: int, *, year_max: int | None = None,
+                   limit: int = 3) -> list[str]:
+    if year_max:
+        rows = conn.execute(
+            "SELECT dt1.doc_id FROM doc_term dt1 "
+            "JOIN doc_term dt2 ON dt1.doc_id = dt2.doc_id "
+            "JOIN doc d ON d.id = dt1.doc_id "
+            "WHERE dt1.term_id=? AND dt2.term_id=? AND d.year>0 AND d.year<=? LIMIT ?",
+            (a, b, year_max, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT dt1.doc_id FROM doc_term dt1 JOIN doc_term dt2 "
+            "ON dt1.doc_id = dt2.doc_id WHERE dt1.term_id=? AND dt2.term_id=? LIMIT ?",
+            (a, b, limit),
+        ).fetchall()
     return [r[0] for r in rows]
 
 

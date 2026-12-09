@@ -25,7 +25,9 @@ to rank operators by value *per dollar* rather than value alone.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -634,7 +636,132 @@ _SINGLETON: dict[str, LLM] = {}
 def get_llm(cfg, store=None) -> LLM:
     key = str(cfg.root)
     inst = _SINGLETON.get(key)
-    if inst is None or (store is not None and inst.store is None):
+    if inst is None:
         inst = LLM(cfg, store)
         _SINGLETON[key] = inst
+    elif store is not None and inst.store is not store:
+        inst.store = store
     return inst
+
+
+# ------------------------------------------------------------------ embeddings
+
+
+def cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na > 0 and nb > 0 else 0.0
+
+
+class Embedder:
+    """Text embedding with deterministic feature-hashing fallback.
+
+    Supports `hashing` (offline, zero-dependency), `openai`, `ollama`, or `auto`.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.dim = max(64, int(getattr(cfg.llm, "embed_dim", 512) or 512))
+        self.model = getattr(cfg.llm, "embed_model", "text-embedding-3-small")
+        req = (getattr(cfg.llm, "embed_backend", "auto") or "auto").lower()
+        self.api_key = (
+            os.environ.get("LACUNA_OPENAI_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        )
+        self.openai_base = (
+            os.environ.get("LACUNA_OPENAI_BASE_URL")
+            or getattr(cfg.llm, "openai_base_url", "https://api.openai.com/v1")
+        ).rstrip("/")
+        self.ollama_base = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        if req == "auto":
+            self.backend = "openai" if self.api_key else "hashing"
+        elif req in ("hashing", "openai", "ollama"):
+            self.backend = req
+        else:
+            self.backend = "hashing"
+
+    @property
+    def is_semantic(self) -> bool:
+        return self.backend in ("openai", "ollama")
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if self.backend == "openai" and self.api_key:
+            try:
+                return self._embed_openai(texts)
+            except Exception as exc:
+                log.warning("openai embedding failed, falling back to hashing: %s",
+                            truncate(str(exc), 120))
+        elif self.backend == "ollama":
+            try:
+                return [self._embed_ollama(t) for t in texts]
+            except Exception as exc:
+                log.warning("ollama embedding failed, falling back to hashing: %s",
+                            truncate(str(exc), 120))
+        return [self._embed_hash(t) for t in texts]
+
+    def embed_one(self, text: str) -> list[float]:
+        return self.embed([text])[0]
+
+    def _embed_hash(self, text: str) -> list[float]:
+        vec = [0.0] * self.dim
+        low = (text or "").lower()
+        words = [w for w in low.split() if len(w) >= 2]
+        feats = list(words)
+        feats.extend(f"{words[i]}_{words[i + 1]}" for i in range(len(words) - 1))
+        padded = f" {low} "
+        feats.extend(padded[i:i + 4] for i in range(max(0, len(padded) - 3)))
+        if not feats:
+            return vec
+        for f in feats:
+            digest = hashlib.blake2b(f.encode("utf-8", "replace"), digest_size=8).digest()
+            h = int.from_bytes(digest, "big")
+            idx = h % self.dim
+            sign = 1.0 if ((h >> 63) & 1) == 0 else -1.0
+            vec[idx] += sign
+        norm = math.sqrt(sum(x * x for x in vec))
+        if norm > 0:
+            vec = [x / norm for x in vec]
+        return vec
+
+    def _embed_openai(self, texts: Sequence[str]) -> list[list[float]]:
+        import urllib.request
+        body = {"model": self.model, "input": list(texts)}
+        req = urllib.request.Request(
+            f"{self.openai_base}/embeddings",
+            data=jdump(body).encode("utf-8"),
+            headers={"content-type": "application/json",
+                     "authorization": f"Bearer {self.api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = jload(resp.read().decode("utf-8"), fallback={}) or {}
+        data = sorted(payload.get("data") or [], key=lambda d: d.get("index", 0))
+        if len(data) != len(texts):
+            raise RuntimeError("incomplete embedding response")
+        return [list(d["embedding"]) for d in data]
+
+    def _embed_ollama(self, text: str) -> list[float]:
+        import urllib.request
+        body = {"model": self.model, "prompt": text}
+        req = urllib.request.Request(
+            f"{self.ollama_base}/api/embeddings",
+            data=jdump(body).encode("utf-8"),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = jload(resp.read().decode("utf-8"), fallback={}) or {}
+        emb = payload.get("embedding")
+        if not isinstance(emb, list) or not emb:
+            raise RuntimeError("empty ollama embedding")
+        return [float(x) for x in emb]
+
+
+def get_embedder(cfg) -> Embedder:
+    return Embedder(cfg)

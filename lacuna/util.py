@@ -296,6 +296,8 @@ class HttpCache:
         self.ttl = timedelta(days=ttl_days)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
@@ -305,7 +307,25 @@ class HttpCache:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = c
+            with self._lock:
+                self._conns.append(c)
         return c
+
+    def close(self) -> None:
+        with self._lock:
+            conns, self._conns = self._conns, []
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        self._local.conn = None
+
+    def __enter__(self) -> "HttpCache":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def _init(self) -> None:
         self._conn().executescript(
@@ -330,7 +350,10 @@ class HttpCache:
         when = parse_iso(row[0])
         if when is None or utcnow() - when > self.ttl:
             return None
-        body = zlib.decompress(row[2]) if row[2] else b""
+        try:
+            body = zlib.decompress(row[2]) if row[2] else b""
+        except zlib.error:
+            return None
         return int(row[1]), body
 
     def put(self, url: str, status: int, body: bytes) -> None:
@@ -493,5 +516,6 @@ def softmax(xs: Sequence[float], temperature: float = 1.0) -> list[float]:
 
 
 def chunked(items: Sequence[Any], size: int) -> Iterator[list]:
-    for i in range(0, len(items), size):
-        yield list(items[i:i + size])
+    step = max(1, size)
+    for i in range(0, len(items), step):
+        yield list(items[i:i + step])
