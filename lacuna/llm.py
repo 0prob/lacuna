@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -393,9 +394,13 @@ class CLIBackend(Backend):
             fh.write(full)
             path = fh.name
         try:
-            cmd = self.template.format(prompt_file=path, model=model or self.model)
+            # Tokenise the template first, then substitute into individual
+            # arguments: no shell, so a model name or path can never become
+            # extra commands.
+            argv = [part.format(prompt_file=path, model=model or self.model)
+                    for part in shlex.split(self.template)]
             with Timer() as t:
-                proc = subprocess.run(cmd, shell=True, capture_output=True,
+                proc = subprocess.run(argv, shell=False, capture_output=True,
                                       text=True, timeout=timeout,
                                       stdin=subprocess.DEVNULL)
             if proc.returncode != 0:

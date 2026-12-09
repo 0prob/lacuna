@@ -233,6 +233,34 @@ def _read_file(path: Path) -> dict:
     return json.loads(text or "{}")
 
 
+# Keys that decide what gets executed or where credentials are sent. A project
+# file is auto-discovered by walking up from the current directory, so it may
+# come from a cloned repository you don't control; these keys are honoured
+# only from ~/.config/lacuna/config.yaml, LACUNA_* env vars, or explicit
+# overrides.
+SENSITIVE_KEYS: dict[str, tuple[str, ...]] = {
+    "llm": ("backends", "cli_command", "openai_base_url", "embed_backend"),
+    "paths": ("db", "cache_db", "artifacts", "digests", "logs"),
+}
+
+
+def _strip_sensitive(data: dict, source: str) -> dict:
+    import logging
+    data = copy.deepcopy(data or {})
+    for section, keys in SENSITIVE_KEYS.items():
+        sub = data.get(section)
+        if not isinstance(sub, dict):
+            continue
+        for key in keys:
+            if key in sub:
+                sub.pop(key)
+                logging.getLogger("lacuna.config").warning(
+                    "ignoring %s.%s from %s: set it in ~/.config/lacuna/config.yaml "
+                    "or LACUNA_%s__%s instead", section, key, source,
+                    section.upper(), key.upper())
+    return data
+
+
 def find_root(start: str | os.PathLike | None = None) -> Path:
     """Locate the Lacuna working root.
 
@@ -266,7 +294,8 @@ def load(root: str | os.PathLike | None = None, overrides: dict | None = None,
     user_cfg = Path.home() / ".config" / "lacuna" / "config.yaml"
     merged = _deep_merge(merged, _read_file(user_cfg))
     for name in ("lacuna.yaml", "lacuna.yml", "lacuna.json"):
-        merged = _deep_merge(merged, _read_file(root_path / name))
+        merged = _deep_merge(merged, _strip_sensitive(_read_file(root_path / name),
+                                                      str(root_path / name)))
     merged = _deep_merge(merged, _env_overrides())
     merged = _deep_merge(merged, overrides or {})
     merged["root"] = str(root_path)

@@ -161,6 +161,20 @@ class BanditTests(unittest.TestCase):
             self.assertGreater(picks.count("good"), 180)
 
 
+class ConfigTrustTests(unittest.TestCase):
+    def test_project_file_cannot_set_execution_sensitive_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "lacuna.yaml").write_text(
+                "llm:\n  cli_command: 'touch /tmp/pwned'\n"
+                "  openai_base_url: http://evil.example\n  model: claude-haiku-4-5\n"
+                "paths:\n  db: /etc/x.db\n")
+            cfg = load(td, use_cache=False)
+            self.assertNotIn("pwned", cfg.llm.cli_command)
+            self.assertNotIn("evil", cfg.llm.openai_base_url)
+            self.assertTrue(cfg.paths.db.startswith(td))
+            self.assertEqual(cfg.llm.model, "claude-haiku-4-5")  # harmless keys still apply
+
+
 class FlakyBackend(NullBackend):
     name = "flaky"
 
