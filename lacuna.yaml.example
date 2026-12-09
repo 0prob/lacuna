@@ -1,0 +1,12 @@
+identity:
+  mailto: you@example.com   # contact address for OpenAlex/Crossref polite pools
+corpus:
+  sources: [openalex, arxiv, crossref, wikipedia]   # add s2 if you have a key
+generate:
+  candidates_per_iteration: 5
+  domains: []        # empty = whole graph; or e.g. [migraine, vasospasm]
+novelty:
+  queries_per_idea: 4
+  hits_per_query: 10
+budget:
+  usd_per_day: 5.0   # cap for LLM spend; 0 = unlimited

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lacuna"
+version = "0.2.0"
+description = "A continually-iterating discovery engine: finds undocumented connections in the literature, tries to refute them, and learns which of its own methods work."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = ["sympy", "pyyaml"]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.40"]
+
+[project.scripts]
+lacuna = "lacuna.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lacuna*"]

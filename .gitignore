@@ -1,0 +1,13 @@
+# local state: ledger, HTTP cache, logs, artifacts
+data/
+# local config may contain a contact address
+lacuna.yaml
+*.db
+*.db-*
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
