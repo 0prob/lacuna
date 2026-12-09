@@ -46,8 +46,9 @@ cp lacuna.yaml.example lacuna.yaml      # set identity.mailto (API polite pools)
 ```
 
 To enable LLM-assisted stages set `ANTHROPIC_API_KEY` (or point the
-`openai_compat` backend at any OpenAI-shaped endpoint). Spend is capped by
-`budget.usd_per_day` in `lacuna.yaml`.
+`openai_compat` backend at any OpenAI-shaped endpoint). Spend is capped at
+$5/day by default; change `budget.usd_per_day` in `~/.config/lacuna/config.yaml`
+(project files cannot raise or remove the cap).
 
 ## Commands
 

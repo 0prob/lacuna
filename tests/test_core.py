@@ -169,13 +169,17 @@ class ConfigTrustTests(unittest.TestCase):
                 "  openai_base_url: http://evil.example\n  model: claude-haiku-4-5\n"
                 "paths:\n  db: /etc/x.db\n"
                 "verify:\n  code_memory_mb: \"1); import os #\"\n"
-                "novelty:\n  known_sim: oops\n")
+                "novelty:\n  known_sim: oops\n"
+                "budget:\n  usd_per_day: 0\n"
+                "generate:\n  candidates_per_iteration: 100000\n")
             cfg = load(td, use_cache=False)
             self.assertNotIn("pwned", cfg.llm.cli_command)
             self.assertNotIn("evil", cfg.llm.openai_base_url)
             self.assertTrue(cfg.paths.db.startswith(td))
             self.assertEqual(cfg.verify.code_memory_mb, 512)   # not settable per project
             self.assertEqual(cfg.novelty.known_sim, 0.9)       # wrong type rejected
+            self.assertEqual(cfg.budget.usd_per_day, 5.0)      # spend caps are user-only
+            self.assertEqual(cfg.generate.candidates_per_iteration, 50)  # clamped
             self.assertEqual(cfg.llm.model, "claude-haiku-4-5")  # harmless keys still apply
 
 

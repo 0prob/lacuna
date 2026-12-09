@@ -8,5 +8,5 @@ generate:
 novelty:
   queries_per_idea: 4
   hits_per_query: 10
-budget:
-  usd_per_day: 5.0   # cap for LLM spend; 0 = unlimited
+# Spend caps, LLM backends, endpoints and paths are user-level settings:
+# put them in ~/.config/lacuna/config.yaml (project files cannot set them).

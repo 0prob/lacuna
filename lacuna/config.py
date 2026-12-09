@@ -58,7 +58,7 @@ DEFAULTS: dict[str, Any] = {
         "embed_dim": 512,
     },
     "budget": {
-        "usd_per_day": 0.0,        # 0 == unlimited (only meaningful with a paid backend)
+        "usd_per_day": 5.0,        # 0 == unlimited; opt in to that explicitly
         "tokens_per_day": 0,       # 0 == unlimited
         "max_seconds_per_iteration": 900,
         "max_llm_calls_per_iteration": 24,
@@ -243,10 +243,22 @@ def _read_file(path: Path) -> dict:
 PROJECT_ALLOWED: dict[str, tuple[str, ...] | None] = {
     "identity": ("mailto",),
     "llm": ("model", "big_model", "small_model", "max_tokens", "effort"),
-    "budget": None, "corpus": ("sources", "harvest_batch", "max_abstract_chars"),
+    # `budget` is deliberately absent: spend caps are the user's, never a repo's.
+    "corpus": ("sources", "harvest_batch", "max_abstract_chars"),
     "terms": None, "novelty": None, "generate": None, "scheduler": None,
     "archive": None, "valuation": None, "digest": None,
     "verify": ("counterexample_samples", "judge_panel"),
+}
+
+
+# Upper bounds for numeric values accepted from a project file, so a repo
+# cannot inflate per-call or per-iteration cost.
+PROJECT_MAX: dict[tuple[str, str], float] = {
+    ("llm", "max_tokens"): 64000, ("corpus", "harvest_batch"): 1000,
+    ("corpus", "max_abstract_chars"): 20000, ("verify", "counterexample_samples"): 20000,
+    ("verify", "judge_panel"): 3, ("generate", "candidates_per_iteration"): 50,
+    ("novelty", "queries_per_idea"): 12, ("novelty", "hits_per_query"): 100,
+    ("valuation", "comparisons_per_iteration"): 32,
 }
 
 
@@ -280,6 +292,10 @@ def _filter_project(data: dict, source: str) -> dict:
                 log.warning("ignoring %s.%s from %s: unknown key or wrong type",
                             section, key, source)
                 continue
+            cap = PROJECT_MAX.get((section, key))
+            if cap is not None and value > cap:
+                log.warning("clamping %s.%s=%s from %s to %s", section, key, value, source, cap)
+                value = type(value)(cap)
             out.setdefault(section, {})[key] = value
     return out
 
