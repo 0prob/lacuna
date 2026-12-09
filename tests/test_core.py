@@ -351,7 +351,7 @@ class BanditTests(unittest.TestCase):
             arm = eng.bandit.ensure_arms(["abc_bridge"], ["bio"])[0]
             surv.arm = arm.id
             eng.store.put_idea(surv)
-            rc = cli_main(["--root", td, "rate", surv.id, "useful", "--note", "solid"])
+            rc = cli_main(["--root", td, "why", surv.id, "--rate", "useful", "--note", "solid"])
             self.assertEqual(rc, 0)
             got = eng.store.get_idea(surv.id, with_evidence=False)
             self.assertEqual(got.status, Status.PROMOTED)
@@ -632,6 +632,8 @@ class AuditRegressionTests(unittest.TestCase):
                 with redirect_stdout(buf2):
                     self.assertEqual(cli_main(["--root", str(root), "why", prefix]), 0)
                     self.assertEqual(cli_main(["--root", str(root), "search", "viscosity", "--json"]), 0)
+                    self.assertEqual(cli_main(["--root", str(root), "search", "--json"]), 0)
+                    self.assertEqual(cli_main(["--root", str(root), "status", "--json"]), 0)
                 self.assertIn("## Claim", buf2.getvalue())
 
 

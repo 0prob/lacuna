@@ -1,17 +1,12 @@
 """`lacuna` command-line entry point.
 
-Subcommands, each a thin wrapper over the modules above:
+Five automated, topic-ready commands (working directory and DB auto-initialize):
 
-  lacuna init              scaffold a working directory
-  lacuna doctor             check backends, corpus reachability, DB health
-  lacuna harvest QUERY...   pull literature into the ledger
-  lacuna run                run N iterations / for T seconds
-  lacuna digest              render the ranked top-N
-  lacuna why IDEA_ID         render a full dossier for one idea
-  lacuna top                 list top ideas as a table
+  lacuna explore [TOPIC...]   auto-harvest, run discovery, and show top ideas
+  lacuna search [QUERY...]    search local docs/ideas, or list top/digest
+  lacuna why IDEA_ID          render full dossier (prefix ok) and optionally --rate
+  lacuna status               health, bandit arms, and optional --check live probes
   lacuna backtest             time-sliced retrospective validation
-  lacuna arms                 scheduler arm report
-  lacuna status                one-screen health summary
 """
 
 from __future__ import annotations
@@ -28,11 +23,18 @@ from .config import ensure_dirs, load
 from .digest import render_digest, render_dossier
 from .engine import Engine
 from .graph import index_new_docs
-from .llm import get_llm
 from .store import Store
 from .util import get_logger
 
 log = get_logger("lacuna.cli")
+
+_RATINGS = {
+    "useful":    (0.95, "promoted"),
+    "promising": (0.75, "survivor"),
+    "trivial":   (0.10, "parked"),
+    "known":     (0.02, "known"),
+    "wrong":     (0.05, "refuted"),
+}
 
 
 def _engine(args) -> Engine:
@@ -41,173 +43,6 @@ def _engine(args) -> Engine:
     log_path = Path(cfg.paths.logs) / "lacuna.log"
     get_logger("lacuna", path=log_path)
     return Engine(cfg)
-
-
-def cmd_init(args) -> int:
-    cfg = load(args.root)
-    ensure_dirs(cfg)
-    with Store(cfg.paths.db):
-        pass
-    print(f"Initialized Lacuna at {cfg.root}")
-    print(f"  db:     {cfg.paths.db}")
-    print(f"  cache:  {cfg.paths.cache_db}")
-    print(f"  logs:   {cfg.paths.logs}")
-    if not cfg.identity.mailto:
-        print("\nSet identity.mailto in lacuna.yaml (or LACUNA_IDENTITY__MAILTO env var) "
-             "before harvesting — OpenAlex/Crossref rate limits depend on it.")
-    return 0
-
-
-def cmd_doctor(args) -> int:
-    cfg = load(args.root)
-    ensure_dirs(cfg)
-    with Store(cfg.paths.db) as store:
-        return _run_doctor(cfg, store)
-
-
-def _run_doctor(cfg, store: Store) -> int:
-    llm = get_llm(cfg, store)
-    print(f"Lacuna v{__version__}  root={cfg.root}")
-    print(f"\nLLM backends (configured order: {cfg.llm.backends}):")
-    report = llm.doctor()  # live-probes each backend; run it exactly once
-    for entry in report:
-        status = "LIVE" if entry["live"] else ("configured" if entry["configured"] else "absent")
-        print(f"  {entry['backend']:14s} {status:12s} {entry['detail']}")
-    if not any(e["live"] for e in report):
-        print("  -> no live LLM backend. Lacuna runs fully on deterministic operators "
-             "(abc_bridge, isolated_gap, morphological_combo); LLM-assisted operators "
-             "and the judge panel are disabled but nothing crashes.")
-    print(f"\nCorpus sources (active: {list(cfg.corpus.sources)}):")
-    active_sources = set(cfg.corpus.sources)
-    import urllib.request
-    for name, url in [("arxiv", "https://export.arxiv.org/api/query?search_query=all:test&max_results=1"),
-                      ("openalex", "https://api.openalex.org/works?per-page=1"),
-                      ("crossref", "https://api.crossref.org/works?rows=1"),
-                      ("wikipedia", "https://en.wikipedia.org/w/api.php?action=query&format=json"),
-                      ("pubmed", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?db=pubmed&retmode=json"),
-                      ("europepmc", "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=test&pageSize=1&format=json"),
-                      ("clinicaltrials", "https://clinicaltrials.gov/api/v2/version")]:
-        tag = "active" if name in active_sources else "optional"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": cfg.identity.user_agent})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                print(f"  {name:14s} [{tag:8s}] reachable (HTTP {r.status})")
-        except Exception as exc:
-            print(f"  {name:14s} [{tag:8s}] UNREACHABLE ({exc})")
-    s = store.summary()
-    print(f"\nStore: {cfg.paths.db}")
-    print(f"  {s['docs']} docs | {s['terms']} terms | {s['cooc_pairs']} co-occurrence "
-         f"pairs | {s['ideas']} ideas | {s['db_bytes']/1e6:.1f} MB")
-    if not cfg.identity.mailto:
-        print("\nWARNING: identity.mailto is empty. Set it before sustained harvesting.")
-    return 0
-
-
-def cmd_harvest(args) -> int:
-    queries = args.query or []
-    if args.file:
-        queries += [ln.strip() for ln in Path(args.file).read_text().splitlines() if ln.strip()]
-    if not queries:
-        print("no queries given (pass QUERY... or --file)", file=sys.stderr)
-        return 2
-    with _engine(args) as eng:
-        stats = eng.harvest(queries, sources=args.sources, per_query=args.limit,
-                            year_min=args.year_min, year_max=args.year_max)
-    print(f"harvested: {stats}")
-    return 0
-
-
-def cmd_run(args) -> int:
-    iterations = args.iterations
-    if iterations is None and args.seconds is None and not args.forever:
-        iterations = 10
-    with _engine(args) as eng:
-        if args.arxiv_feed:
-            _refresh_from_arxiv(eng, args.arxiv_feed)
-        t0 = time.time()
-
-        def on_step(r):
-            print(f"[{r.iteration}] {r.arm:30s} gen={r.generated:2d} dup={r.duplicates:2d} "
-                  f"surv={r.survivors:2d} promoted={r.promoted:2d} ${r.cost_usd:.4f} "
-                  f"{r.seconds:5.1f}s  {r.note}")
-
-        results = eng.run(
-            iterations=iterations, seconds=args.seconds, on_step=on_step,
-            active_harvest=args.active_harvest,
-            domains=args.topics or None,
-            operators=args.operators or None,
-        )
-    elapsed = time.time() - t0
-    total_ideas = sum(r.generated for r in results)
-    total_survivors = sum(r.survivors for r in results)
-    total_cost = sum(r.cost_usd for r in results)
-    print(f"\n{len(results)} iterations in {elapsed:.1f}s | {total_ideas} generated | "
-          f"{total_survivors} survived screening | ${total_cost:.4f} spent")
-    return 0
-
-
-def cmd_explore(args) -> int:
-    topics = [t.strip() for t in args.topic if t.strip()]
-    if not topics:
-        print("pass at least one TOPIC", file=sys.stderr)
-        return 2
-    with _engine(args) as eng:
-        if args.offline:
-            eng.cfg.corpus.sources = []
-        else:
-            need_harvest = [
-                t for t in topics
-                if args.harvest or len(eng.store.search_docs(t, limit=args.min_docs)) < args.min_docs
-            ]
-            if need_harvest:
-                print(f"Harvesting literature for: {', '.join(need_harvest)} ...")
-                stats = eng.harvest(need_harvest, sources=args.sources, per_query=args.harvest_limit)
-                print(f"Harvested: {stats}")
-
-        def on_step(r):
-            print(f"[{r.iteration}] {r.arm:30s} gen={r.generated:2d} dup={r.duplicates:2d} "
-                  f"surv={r.survivors:2d} ${r.cost_usd:.4f} {r.seconds:5.1f}s")
-
-        results = eng.run(
-            iterations=args.iterations, seconds=args.seconds, on_step=on_step,
-            active_harvest=args.active_harvest,
-            domains=topics,
-            operators=args.operators or None,
-        )
-        print(f"\nExplore complete ({len(results)} iterations). Top ideas:\n")
-        ideas = eng.store.ideas(
-            status=["survivor", "promoted"], order="score DESC", limit=args.top
-        )
-        if not ideas:
-            print("(no surviving ideas yet — try harvesting more docs or lowering --min-docs)")
-            return 0
-        for rank, idea in enumerate(ideas, 1):
-            print(f"{rank}. [{idea.id}] score={idea.score:.3f} nov={idea.novelty.score:.2f} "
-                  f"({idea.best_verdict.value}) {idea.title}")
-            print(f"   {idea.statement[:180]}")
-        print("\nRun `lacuna why <id>` (prefix ok) for the full dossier.")
-    return 0
-
-
-def _refresh_from_arxiv(eng: Engine, categories: list[str]) -> None:
-    from .corpus import ArxivSource
-    src = ArxivSource(eng.cfg, eng.corpus.cache)
-    for cat in categories:
-        docs = src.listing(cat, limit=100)
-        n = eng.store.upsert_docs(docs)
-        print(f"arxiv:{cat} listing: {len(docs)} fetched, {n} new")
-    index_new_docs(eng.store, eng.cfg)
-
-
-def cmd_digest(args) -> int:
-    eng = _engine(args)
-    text = render_digest(eng.store, eng.cfg, limit=args.limit)
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-        print(f"wrote {args.out}")
-    else:
-        print(text)
-    return 0
 
 
 def _resolve_idea_id(store: Store, raw_id: str) -> str | None:
@@ -221,23 +56,127 @@ def _resolve_idea_id(store: Store, raw_id: str) -> str | None:
     return None
 
 
-def cmd_why(args) -> int:
+def _refresh_from_arxiv(eng: Engine, categories: list[str]) -> None:
+    from .corpus import ArxivSource
+    src = ArxivSource(eng.cfg, eng.corpus.cache)
+    for cat in categories:
+        docs = src.listing(cat, limit=100)
+        n = eng.store.upsert_docs(docs)
+        print(f"arxiv:{cat} listing: {len(docs)} fetched, {n} new")
+    index_new_docs(eng.store, eng.cfg)
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_explore(args) -> int:
+    topics = [t.strip() for t in (args.topic or []) if t.strip()]
+    if args.file:
+        topics += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    iterations = args.iterations
+    if iterations is None and args.seconds is None and not args.forever:
+        iterations = 10
+
     with _engine(args) as eng:
-        iid = _resolve_idea_id(eng.store, args.idea_id)
-        if not iid:
-            return 1
-        print(render_dossier(eng.store, iid))
+        if args.arxiv_feed and not args.offline:
+            _refresh_from_arxiv(eng, args.arxiv_feed)
+
+        if args.offline:
+            eng.cfg.corpus.sources = []
+        elif topics:
+            need_harvest = [
+                t for t in topics
+                if args.harvest or args.harvest_only
+                or len(eng.store.search_docs(t, limit=args.min_docs)) < args.min_docs
+            ]
+            if need_harvest:
+                print(f"Harvesting literature for: {', '.join(need_harvest)} ...")
+                stats = eng.harvest(
+                    need_harvest, sources=args.sources, per_query=args.harvest_limit,
+                    year_min=args.year_min, year_max=args.year_max,
+                )
+                print(f"Harvested: {stats}")
+            if args.harvest_only:
+                return 0
+        elif args.harvest_only:
+            print("pass TOPIC... or --file with --harvest-only", file=sys.stderr)
+            return 2
+
+        t0 = time.time()
+
+        def on_step(r):
+            print(f"[{r.iteration}] {r.arm:30s} gen={r.generated:2d} dup={r.duplicates:2d} "
+                  f"surv={r.survivors:2d} ${r.cost_usd:.4f} {r.seconds:5.1f}s"
+                  + (f"  {r.note}" if r.note else ""))
+
+        results = eng.run(
+            iterations=iterations, seconds=args.seconds, on_step=on_step,
+            active_harvest=args.active_harvest,
+            domains=topics or None,
+            operators=args.operators or None,
+        )
+        elapsed = time.time() - t0
+        total_ideas = sum(r.generated for r in results)
+        total_survivors = sum(r.survivors for r in results)
+        total_cost = sum(r.cost_usd for r in results)
+        print(f"\nExplore complete ({len(results)} iterations in {elapsed:.1f}s | "
+              f"{total_ideas} generated | {total_survivors} survived | ${total_cost:.4f} spent)")
+
+        if args.digest_out:
+            text = render_digest(eng.store, eng.cfg, limit=args.top)
+            Path(args.digest_out).write_text(text, encoding="utf-8")
+            print(f"wrote {args.digest_out}")
+
+        ideas = eng.store.ideas(status=["survivor", "promoted"], order="score DESC", limit=args.top)
+        if not ideas:
+            print("(no surviving ideas yet — try harvesting more docs or lowering --min-docs)")
+            return 0
+        print("\nTop ideas:")
+        for rank, idea in enumerate(ideas, 1):
+            print(f"  {rank}. [{idea.id}] score={idea.score:.3f} nov={idea.novelty.score:.2f} "
+                  f"({idea.best_verdict.value}) {idea.title}")
+            print(f"     {idea.statement[:180]}")
+        print("\nRun `lacuna why <id>` (prefix ok) for the full dossier or `--rate` to give feedback.")
     return 0
 
 
 def cmd_search(args) -> int:
-    query = " ".join(args.query).strip()
-    if not query:
-        print("pass a search query", file=sys.stderr)
-        return 2
-    show_docs = args.docs or not args.ideas
-    show_ideas = args.ideas or not args.docs
+    query = " ".join(args.query or []).strip()
     with _engine(args) as eng:
+        if not query:
+            if args.digest or args.out:
+                text = render_digest(eng.store, eng.cfg, limit=args.limit)
+                if args.out:
+                    Path(args.out).write_text(text, encoding="utf-8")
+                    print(f"wrote {args.out}")
+                else:
+                    print(text)
+                return 0
+            ideas = eng.store.ideas(
+                order="score DESC", limit=args.limit,
+                status=args.status.split(",") if args.status else None,
+            )
+            if args.json:
+                print(json.dumps([
+                    {"id": i.id, "score": round(i.score, 4), "novelty": round(i.novelty.score, 3),
+                     "verification": round(i.verification_strength, 3),
+                     "status": i.status.value, "operator": i.operator, "domain": i.domain,
+                     "title": i.title, "statement": i.statement}
+                    for i in ideas
+                ], indent=2))
+                return 0
+            if not ideas:
+                print("(no ideas yet — run `lacuna explore \"your topic\"`)")
+                return 0
+            print(f"{'score':>6} {'nov':>5} {'ver':>5} {'status':<10} {'op':<20} title")
+            for i in ideas:
+                print(f"{i.score:6.3f} {i.novelty.score:5.2f} {i.verification_strength:5.2f} "
+                      f"{i.status.value:<10} {i.operator[:20]:<20} {i.title[:70]}  [{i.id}]")
+            return 0
+
+        show_docs = args.docs or not args.ideas
+        show_ideas = args.ideas or not args.docs
         doc_hits = []
         if show_docs:
             for doc_id, score in eng.store.search_docs(query, limit=args.limit):
@@ -270,114 +209,131 @@ def cmd_search(args) -> int:
     return 0
 
 
-def cmd_top(args) -> int:
+def cmd_why(args) -> int:
+    from .types import Status
     with _engine(args) as eng:
-        ideas = eng.store.ideas(
-            order="score DESC", limit=args.limit,
-            status=args.status.split(",") if args.status else None,
-        )
-    if args.json:
-        print(json.dumps([
-            {"id": i.id, "score": round(i.score, 4), "novelty": round(i.novelty.score, 3),
-             "verification": round(i.verification_strength, 3),
-             "status": i.status.value, "operator": i.operator, "domain": i.domain,
-             "title": i.title, "statement": i.statement}
-            for i in ideas
-        ], indent=2))
-        return 0
-    if not ideas:
-        print("(no ideas yet)")
-        return 0
-    print(f"{'score':>6} {'nov':>5} {'ver':>5} {'status':<10} {'op':<20} title")
-    for i in ideas:
-        print(f"{i.score:6.3f} {i.novelty.score:5.2f} {i.verification_strength:5.2f} "
-              f"{i.status.value:<10} {i.operator[:20]:<20} {i.title[:70]}  [{i.id}]")
-    return 0
-
-
-def cmd_arms(args) -> int:
-    with _engine(args) as eng:
-        rows = eng.bandit.report()
-    if args.json:
-        print(json.dumps(rows, indent=2))
-        return 0
-    for row in rows:
-        flag = "" if row["enabled"] else " (disabled)"
-        print(f"{row['mean']:.3f}  n={row['pulls']:<4d} ${row['cost_sum']:.4f}  "
-              f"{row['arm']}{flag}")
-    return 0
-
-
-def cmd_backtest(args) -> int:
-    eng = _engine(args)
-    cutoffs = args.cutoff or suggest_cutoffs(eng.store, n=args.n)
-    if not cutoffs:
-        print("not enough year-spread in the corpus for a meaningful backtest; "
-             "harvest more (older) literature first", file=sys.stderr)
-        return 1
-    results = sweep(eng.store, eng.cfg, cutoffs=cutoffs, k=args.k)
-    print(f"{'cutoff':>7} {'precision':>10} {'baseline':>9} {'lift':>6} {'hits/n':>8}")
-    for r in results:
-        print(f"{r.cutoff_year:7d} {r.precision:10.3f} {r.baseline:9.3f} "
-             f"{r.lift:6.2f}x {r.hits:3d}/{r.n:<3d}")
-        for h in r.examples_hit[:3]:
-            print(f"          hit:  {h}")
+        iid = _resolve_idea_id(eng.store, args.idea_id)
+        if not iid:
+            return 1
+        if args.rate:
+            idea = eng.store.get_idea(iid, with_evidence=False)
+            if idea is None:
+                print(f"no such idea: {args.idea_id}", file=sys.stderr)
+                return 1
+            reward, status_val = _RATINGS[args.rate]
+            idea.status = Status(status_val)
+            tag = f"human:{args.rate}"
+            if tag not in idea.tags:
+                idea.tags.append(tag)
+            eng.store.put_idea(idea)
+            eng.store.event("human_rating", ref=idea.id, rating=args.rate,
+                            reward=reward, note=args.note or "")
+            arm = eng.store.get_arm(idea.arm) if idea.arm else None
+            if arm is not None:
+                eng.bandit.update(arm, reward, 0.0, idea.iteration,
+                                  idea_id=idea.id, source="human_rating", rating=args.rate)
+            print(f"rated {idea.id} -> {args.rate} (status={idea.status.value}, reward={reward:.2f})")
+            if not args.show:
+                return 0
+        print(render_dossier(eng.store, iid))
     return 0
 
 
 def cmd_status(args) -> int:
     with _engine(args) as eng:
         s = eng.store.summary()
+        arms = eng.bandit.report()
         payload = {
-            "version": __version__, "root": str(eng.cfg.root), "iteration": eng.iteration,
-            "summary": s, "llm_backend": eng.llm.backend.name, "llm_enabled": eng.llm.enabled,
+            "version": __version__,
+            "root": str(eng.cfg.root),
+            "iteration": eng.iteration,
+            "summary": s,
+            "llm_backend": eng.llm.backend.name,
+            "llm_enabled": eng.llm.enabled,
+            "arms": arms,
         }
+        if args.check:
+            payload["llm_probes"] = eng.llm.doctor()
+            payload["source_probes"] = _probe_sources(eng.cfg)
+
     if args.json:
         print(json.dumps(payload, indent=2))
         return 0
+
     print(f"Lacuna v{__version__}  root={payload['root']}  iteration={payload['iteration']}")
     print(f"docs={s['docs']}  terms={s['terms']}  cooc={s['cooc_pairs']}  "
-          f"ideas={s['ideas']}  checks={s['checks']}")
+          f"ideas={s['ideas']}  checks={s['checks']}  db={s['db_bytes']/1e6:.1f} MB")
     print(f"by status: {s['by_status']}")
     print(f"spend today: ${s['spend_today']['usd']:.4f} "
           f"({s['spend_today']['llm_calls']} llm calls, {s['spend_today']['tokens']} tokens)")
     print(f"llm backend: {payload['llm_backend']}  enabled={payload['llm_enabled']}")
+
+    if arms:
+        print("\nArms:")
+        for row in arms[:10]:
+            flag = "" if row["enabled"] else " (disabled)"
+            print(f"  {row['mean']:.3f}  n={row['pulls']:<4d} ${row['cost_sum']:.4f}  {row['arm']}{flag}")
+
+    if args.check:
+        print("\nLLM probes:")
+        for entry in payload["llm_probes"]:
+            st = "LIVE" if entry["live"] else ("configured" if entry["configured"] else "absent")
+            print(f"  {entry['backend']:14s} {st:12s} {entry['detail']}")
+        print("\nCorpus source probes:")
+        for sp in payload["source_probes"]:
+            print(f"  {sp['source']:14s} [{sp['mode']:8s}] {sp['detail']}")
     return 0
 
 
-_RATINGS = {
-    "useful":    (0.95, "promoted"),
-    "promising": (0.75, "survivor"),
-    "trivial":   (0.10, "parked"),
-    "known":     (0.02, "known"),
-    "wrong":     (0.05, "refuted"),
-}
+def _probe_sources(cfg) -> list[dict]:
+    import urllib.request
+    active_sources = set(cfg.corpus.sources)
+    endpoints = [
+        ("arxiv", "https://export.arxiv.org/api/query?search_query=all:test&max_results=1"),
+        ("openalex", "https://api.openalex.org/works?per-page=1"),
+        ("crossref", "https://api.crossref.org/works?rows=1"),
+        ("wikipedia", "https://en.wikipedia.org/w/api.php?action=query&format=json"),
+        ("pubmed", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/einfo.fcgi?db=pubmed&retmode=json"),
+        ("europepmc", "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=test&pageSize=1&format=json"),
+        ("clinicaltrials", "https://clinicaltrials.gov/api/v2/version"),
+    ]
+    out = []
+    for name, url in endpoints:
+        mode = "active" if name in active_sources else "optional"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": cfg.identity.user_agent})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                out.append({"source": name, "mode": mode, "ok": True, "detail": f"reachable (HTTP {r.status})"})
+        except Exception as exc:
+            out.append({"source": name, "mode": mode, "ok": False, "detail": f"UNREACHABLE ({exc})"})
+    return out
 
 
-def cmd_rate(args) -> int:
-    from .types import Status
+def cmd_backtest(args) -> int:
     with _engine(args) as eng:
-        iid = _resolve_idea_id(eng.store, args.idea_id)
-        if not iid:
+        cutoffs = args.cutoff or suggest_cutoffs(eng.store, n=args.n)
+        if not cutoffs:
+            print("not enough year-spread in the corpus for a meaningful backtest; "
+                  "harvest more (older) literature first", file=sys.stderr)
             return 1
-        idea = eng.store.get_idea(iid, with_evidence=False)
-        if idea is None:
-            print(f"no such idea: {args.idea_id}", file=sys.stderr)
-            return 1
-        reward, status_val = _RATINGS[args.rating]
-        idea.status = Status(status_val)
-        tag = f"human:{args.rating}"
-        if tag not in idea.tags:
-            idea.tags.append(tag)
-        eng.store.put_idea(idea)
-        eng.store.event("human_rating", ref=idea.id, rating=args.rating,
-                        reward=reward, note=args.note or "")
-        arm = eng.store.get_arm(idea.arm) if idea.arm else None
-        if arm is not None:
-            eng.bandit.update(arm, reward, 0.0, idea.iteration,
-                              idea_id=idea.id, source="human_rating", rating=args.rating)
-        print(f"rated {idea.id} -> {args.rating} (status={idea.status.value}, reward={reward:.2f})")
+        results = sweep(eng.store, eng.cfg, cutoffs=cutoffs, k=args.k)
+    if args.json:
+        print(json.dumps([
+            {"cutoff_year": r.cutoff_year, "precision": r.precision, "baseline": r.baseline,
+             "lift": r.lift, "hits": r.hits, "n": r.n, "examples_hit": r.examples_hit}
+            for r in results
+        ], indent=2))
+        return 0
+    print(f"{'cutoff':>7} {'precision':>10} {'baseline':>9} {'lift':>6} {'hits/n':>8}")
+    for r in results:
+        print(f"{r.cutoff_year:7d} {r.precision:10.3f} {r.baseline:9.3f} "
+              f"{r.lift:6.2f}x {r.hits:3d}/{r.n:<3d}")
+        for h in r.examples_hit[:3]:
+            print(f"          hit:  {h}")
     return 0
+
+
+# ------------------------------------------------------------------ parser
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -386,89 +342,56 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--debug", action="store_true", help="re-raise exceptions with traceback")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("init", help="initialize working directory and database").set_defaults(fn=cmd_init)
-    sub.add_parser("doctor", help="probe LLM backends, literature sources, and store").set_defaults(fn=cmd_doctor)
-
-    st = sub.add_parser("status", help="one-screen health summary")
-    st.add_argument("--json", action="store_true")
-    st.set_defaults(fn=cmd_status)
-
-    ar = sub.add_parser("arms", help="scheduler arm report")
-    ar.add_argument("--json", action="store_true")
-    ar.set_defaults(fn=cmd_arms)
-
-    h = sub.add_parser("harvest", help="pull literature into the local ledger")
-    h.add_argument("query", nargs="*")
-    h.add_argument("--file", help="file of newline-separated queries")
-    h.add_argument("--sources", nargs="*", default=None)
-    h.add_argument("--limit", type=int, default=100)
-    h.add_argument("--year-min", type=int, default=None)
-    h.add_argument("--year-max", type=int, default=None)
-    h.set_defaults(fn=cmd_harvest)
-
-    r = sub.add_parser("run", help="run discovery iterations (defaults to 10 if no budget given)")
-    r.add_argument("--iterations", type=int, default=None)
-    r.add_argument("--seconds", type=float, default=None)
-    r.add_argument("--forever", action="store_true", help="run until interrupted or daily budget exhausted")
-    r.add_argument("--topic", nargs="*", dest="topics", default=None,
-                   help="focus this run on specific topic(s)")
-    r.add_argument("--operator", nargs="*", dest="operators", default=None,
-                   help="restrict this run to specific operator(s)")
-    r.add_argument("--arxiv-feed", nargs="*", default=None,
-                   help="arXiv category codes to pull fresh listings from before running, "
-                        "e.g. cs.LG q-bio.NC")
-    r.add_argument("--active-harvest", action="store_true",
-                   help="harvest targeted literature for top surviving bridge endpoints")
-    r.set_defaults(fn=cmd_run)
-
-    ex = sub.add_parser("explore", help="harvest (if needed), run discovery on a topic, and show top ideas")
-    ex.add_argument("topic", nargs="+", help="topic(s) to explore")
-    ex.add_argument("--iterations", type=int, default=10)
+    ex = sub.add_parser("explore", help="auto-harvest, run discovery, and show top ideas")
+    ex.add_argument("topic", nargs="*", help="topic(s) to explore (omit to run across existing corpus)")
+    ex.add_argument("--file", help="file of newline-separated topics/queries")
+    ex.add_argument("--iterations", type=int, default=None, help="iterations to run (default: 10)")
     ex.add_argument("--seconds", type=float, default=None)
+    ex.add_argument("--forever", action="store_true", help="run until interrupted or budget exhausted")
     ex.add_argument("--harvest", action="store_true", help="always harvest even if local docs exist")
-    ex.add_argument("--offline", action="store_true", help="skip harvesting; use local corpus only")
+    ex.add_argument("--harvest-only", action="store_true", help="harvest and index without running iterations")
+    ex.add_argument("--offline", action="store_true", help="local corpus only (no network calls)")
     ex.add_argument("--min-docs", type=int, default=15, help="local doc threshold before auto-harvest")
     ex.add_argument("--harvest-limit", type=int, default=50, help="docs per topic when harvesting")
     ex.add_argument("--sources", nargs="*", default=None)
+    ex.add_argument("--year-min", type=int, default=None)
+    ex.add_argument("--year-max", type=int, default=None)
     ex.add_argument("--operator", nargs="*", dest="operators", default=None)
+    ex.add_argument("--arxiv-feed", nargs="*", default=None)
     ex.add_argument("--active-harvest", action="store_true")
-    ex.add_argument("--top", type=int, default=7, help="number of top ideas to display")
+    ex.add_argument("--top", type=int, default=7, help="number of top ideas to show")
+    ex.add_argument("--digest-out", default=None, help="also write markdown digest to file")
     ex.set_defaults(fn=cmd_explore)
 
-    sr = sub.add_parser("search", help="search local harvested documents and generated ideas")
-    sr.add_argument("query", nargs="+")
+    sr = sub.add_parser("search", help="search local docs/ideas, or list top ideas when query omitted")
+    sr.add_argument("query", nargs="*")
     sr.add_argument("--docs", action="store_true", help="search harvested documents only")
     sr.add_argument("--ideas", action="store_true", help="search generated ideas only")
-    sr.add_argument("--limit", type=int, default=10)
+    sr.add_argument("--status", default=None, help="filter top ideas by status")
+    sr.add_argument("--digest", action="store_true", help="render markdown digest (when query omitted)")
+    sr.add_argument("--out", default=None, help="write digest to file")
+    sr.add_argument("--limit", type=int, default=15)
     sr.add_argument("--json", action="store_true")
     sr.set_defaults(fn=cmd_search)
 
-    d = sub.add_parser("digest", help="render ranked top-N digest")
-    d.add_argument("--limit", type=int, default=None)
-    d.add_argument("--out", default=None)
-    d.set_defaults(fn=cmd_digest)
-
-    w = sub.add_parser("why", help="render full dossier for one idea (prefix ok)")
+    w = sub.add_parser("why", help="render full dossier for an idea (prefix ok) and optionally rate it")
     w.add_argument("idea_id")
+    w.add_argument("--rate", choices=sorted(_RATINGS), default=None, help="record human feedback")
+    w.add_argument("--note", default="")
+    w.add_argument("--show", action="store_true", help="also print dossier after rating")
     w.set_defaults(fn=cmd_why)
 
-    t = sub.add_parser("top", help="list top ideas")
-    t.add_argument("--limit", type=int, default=20)
-    t.add_argument("--status", default=None)
-    t.add_argument("--json", action="store_true")
-    t.set_defaults(fn=cmd_top)
+    st = sub.add_parser("status", help="store health, bandit arms, and optional --check live probes")
+    st.add_argument("--check", action="store_true", help="live-probe LLM backends and literature sources")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(fn=cmd_status)
 
-    b = sub.add_parser("backtest")
+    b = sub.add_parser("backtest", help="time-sliced retrospective validation")
     b.add_argument("--cutoff", type=int, nargs="*", default=None)
     b.add_argument("--n", type=int, default=3)
     b.add_argument("--k", type=int, default=50)
+    b.add_argument("--json", action="store_true")
     b.set_defaults(fn=cmd_backtest)
-
-    rt = sub.add_parser("rate", help="record human feedback on an idea and update its arm")
-    rt.add_argument("idea_id")
-    rt.add_argument("rating", choices=sorted(_RATINGS))
-    rt.add_argument("--note", default="")
-    rt.set_defaults(fn=cmd_rate)
 
     return p
 
